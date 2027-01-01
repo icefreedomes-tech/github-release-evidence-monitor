@@ -75,7 +75,7 @@ class ApiTests(unittest.TestCase):
     def test_pagination_repartition(self):
         for cut in (1,2,3):
             api=GitHub()
-            items=[{"id":i} for i in range(4)]
+            items=[{"id":i} for i in range(1,5)]
             api.get=Mock(side_effect=[({"total_count":4,"jobs":items[:cut]},'<https://api.github.com/x?page=2>; rel="next"'),({"total_count":4,"jobs":items[cut:]},"")])
             self.assertEqual(api.pages("/x","jobs"),items)
     def test_incomplete_duplicate(self):
@@ -166,7 +166,7 @@ class MonitorTests(unittest.TestCase):
                         with urllib.request.urlopen(request,timeout=3) as r:self.assertEqual(json.load(r)["requests"],0)
                         mocked.assert_called_once()
                         with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(request,timeout=3)
-                        self.assertEqual(e.exception.code,429)
+                        with e.exception as err_resp:self.assertEqual(err_resp.code,429)
                 finally:srv.shutdown();th.join(3)
 
 if __name__=="__main__":unittest.main()

@@ -14,6 +14,8 @@ from .budget import BudgetLimit
 ROOT=Path(__file__).resolve().parent.parent
 def policies(path):
     data=json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(data,list):
+        raise ValueError("Watchlist must be a JSON array")
     result=[validate_policy(p) for p in data]
     if not result or len(result)>10 or len({p["repo"].lower() for p in result})!=len(result):
         raise ValueError("Watchlist must have 1 to 10 unique repositories")
@@ -49,17 +51,18 @@ class RefreshGate:
         self.running = False
         self.last_start = None
 
-    def run(self, minimum, collect):
+    def run(self, minimum, collect, prepare=None):
         with self.lock:
             if self.running:
                 return {"error": "Refresh already running"}, 409
             start = time.monotonic()
             if self.last_start is not None and start - self.last_start < minimum:
                 return {"error": f"Wait at least {minimum} seconds between refreshes"}, 429
+            prepared = prepare() if prepare is not None else None
             self.last_start = start
             self.running = True
         try:
-            return collect(), 200
+            return (collect(prepared) if prepare is not None else collect()), 200
         finally:
             with self.lock:
                 self.running = False
@@ -73,14 +76,14 @@ def make_server(ps,store,port,interval=0):
             raise PolicyUnavailable from exc
     gate = RefreshGate()
     api=GitHub()
-    def run_refresh():
-        return refresh(current(),store,api)
-    def refresh_report():
-        return {"requests": run_refresh(), "report": reports(current(), store)}
+    def run_refresh(active_policies):
+        return refresh(active_policies,store,api)
+    def refresh_report(active_policies):
+        return {"requests": run_refresh(active_policies), "report": reports(current(), store)}
     def timed():
         while True:
             time.sleep(interval)
-            try:gate.run(interval, run_refresh)
+            try:gate.run(interval, run_refresh, prepare=current)
             except Exception:print("Scheduled refresh failed",flush=True)
     class Handler(BaseHTTPRequestHandler):
         def handle_one_request(self):
@@ -113,10 +116,13 @@ def make_server(ps,store,port,interval=0):
             return self.json({"error":"Not found"},404)
         def do_POST(self):
             origin=self.headers.get("Origin")
-            if not self.allowed_host() or origin!=f"http://{self.headers.get('Host')}" or self.headers.get("X-Release-Monitor")!="refresh" or self.headers.get("Content-Length","0")!="0":
+            if (not self.allowed_host() or origin!=f"http://{self.headers.get('Host')}"
+                    or self.headers.get("X-Release-Monitor")!="refresh"
+                    or self.headers.get("Transfer-Encoding") is not None
+                    or self.headers.get("Content-Length","0")!="0"):
                 return self.json({"error":"Local dashboard refresh only"},403)
             if self.path!="/api/refresh":return self.json({"error":"Not found"},404)
-            body, status = gate.run(60, refresh_report)
+            body, status = gate.run(60, refresh_report, prepare=current)
             self.json(body, status)
     if interval and interval<1800:raise ValueError("Minimum automatic refresh interval is 1800 seconds")
     srv=ThreadingHTTPServer(("127.0.0.1",port),Handler)
@@ -140,12 +146,13 @@ def main():
     elif a.action=="report":print(json.dumps(reports(ps,store),indent=2))
     elif a.action=="serve":server(lambda: policies(a.config),store,a.port,a.interval)
     elif a.action=="verify":
-        p=next(p for p in ps if p["repo"]==a.repo)
-        s=store.latest(a.repo)
+        p=next((p for p in ps if p["repo"].lower()==a.repo.lower()),None)
+        if p is None:raise SystemExit(f"Repository not in watchlist: {a.repo}")
+        s=store.latest(p["repo"])
         if not s or s["policy_hash"]!=policy_hash(p):raise SystemExit("Refresh first")
         try:
-            store.proof(a.repo,verify(s,p,a.file,store=store))
-        except BudgetLimit as exc:
+            store.proof(p["repo"],verify(s,p,a.file,store=store))
+        except (BudgetLimit, ValueError) as exc:
             raise SystemExit(str(exc)) from None
         print("Verified actual artifact provenance under configured policy")
 if __name__=="__main__":main()

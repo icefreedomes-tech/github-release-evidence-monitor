@@ -1,16 +1,20 @@
 """Bounded public GitHub REST reads. No mutation, execution or crawling."""
+from email.utils import parsedate_to_datetime
 import json
 import math
 from http.client import HTTPException
 import os
+import threading
 import time
 import urllib.request
 import urllib.error
 from urllib.parse import quote, urlsplit, parse_qs
+from . import __version__
 from .budget import LIMITS, BudgetLimit, reserve
-from .domain import COLLECTION_VERSION, SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run
+from .domain import COLLECTION_VERSION, SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run, positive_id
 
 BASE="https://api.github.com"
+MAX_PAUSE=3600
 class ApiError(Exception):
     def __init__(self,status,reason,details=None):
         self.status=status
@@ -24,8 +28,16 @@ def rate_headers(headers):
     out={}
     for header,key in fields.items():
         value=headers.get(header,"")
-        if isinstance(value,str) and value.isascii() and value.isdigit() and len(value)<=12:
+        if not isinstance(value,str):continue
+        if value.isascii() and value.isdigit() and len(value)<=12:
             out[key]=int(value)
+        elif header=="Retry-After" and value.strip():
+            try:
+                dt=parsedate_to_datetime(value)
+                if dt.tzinfo is not None:
+                    out[key]=max(0,min(MAX_PAUSE,int(dt.timestamp()-time.time())))
+            except (TypeError,ValueError,OverflowError):
+                pass
     return out
 
 def error_kind(status,rate):
@@ -40,12 +52,27 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):
         return None
 
+_OPENER_LOCK=threading.Lock()
+_SHARED_OPENER=None
+
+def _shared_opener():
+    global _SHARED_OPENER
+    if _SHARED_OPENER is None:
+        with _OPENER_LOCK:
+            if _SHARED_OPENER is None:
+                _SHARED_OPENER=urllib.request.build_opener(NoRedirect())
+    return _SHARED_OPENER
+
+class _LazyOpener:
+    def open(self,*args,**kwargs):
+        return _shared_opener().open(*args,**kwargs)
+
 class GitHub:
     def __init__(self, budget=None):
         self.budget=LIMITS["requests_per_refresh"] if budget is None else budget
         self.requests=0
         self.defer_until=0
-        self.opener=urllib.request.build_opener(NoRedirect())
+        self.opener=_LazyOpener()
         self.store = None
         self.next_start = None
     def begin_refresh(self, store=None):
@@ -56,7 +83,7 @@ class GitHub:
     def _quota(self,rate,limited=False):
         if not limited and rate.get("remaining")!=0:return
         t=time.time()
-        delay=max(rate.get("retry_after",0),rate.get("reset",0)-t,60)
+        delay=min(max(rate.get("retry_after",0),rate.get("reset",0)-t,60),MAX_PAUSE)
         self.defer_until=max(self.defer_until,t+delay)
         if self.store is not None:
             self.store.pause_until(math.ceil(self.defer_until))
@@ -65,7 +92,7 @@ class GitHub:
             raise ApiError(0,"Request budget or path rejected")
         if time.time()<self.defer_until:
             raise ApiError(0,"GitHub quota pause; retry after indicated time",{"kind":"rate_limited","retry_at":int(self.defer_until),"endpoint":path.split("?")[0]})
-        headers={"Accept":"application/vnd.github+json","User-Agent":"ReleaseEvidenceMonitor/0.1",
+        headers={"Accept":"application/vnd.github+json","User-Agent":f"ReleaseEvidenceMonitor/{__version__}",
                  "X-GitHub-Api-Version":"2022-11-28"}
         token=os.environ.get("RELEASE_MONITOR_GITHUB_TOKEN")
         if token: headers["Authorization"]="Bearer "+token
@@ -114,7 +141,7 @@ class GitHub:
             if not nxt:
                 if total is not None and len(data)!=total:raise ApiError(0,"Incomplete collection")
                 ids=[i.get("id") for i in data]
-                if any(type(i) is not int or i<0 for i in ids) or len(ids)!=len(set(ids)):raise ApiError(0,"Missing or duplicate page identity")
+                if any(not positive_id(i) for i in ids) or len(ids)!=len(set(ids)):raise ApiError(0,"Missing or duplicate page identity")
                 return data
             # Reconstruct the next request ourselves; never follow arbitrary links.
             try:

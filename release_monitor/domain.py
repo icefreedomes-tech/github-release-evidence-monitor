@@ -14,22 +14,40 @@ def now():
 def policy_hash(policy):
     return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+def positive_id(value):
+    return type(value) is int and value > 0
+
+def _nonempty_str(value):
+    return isinstance(value, str) and bool(value)
+
 def validate_policy(p):
-    if not REPO.fullmatch(p["repo"]) or any(x in (".","..") for x in p["repo"].split("/")):
+    if not isinstance(p, dict):
+        raise ValueError("Policy must be a JSON object")
+    if not _nonempty_str(p.get("repo")) or not REPO.fullmatch(p["repo"]) or any(x in (".","..") for x in p["repo"].split("/")):
         raise ValueError("Invalid repository")
-    if not isinstance(p["branch"], str) or not p["branch"]:
+    if not _nonempty_str(p.get("branch")):
         raise ValueError("Invalid branch")
+    if not isinstance(p.get("workflows"), list):
+        raise ValueError("Invalid workflows list")
+    if p.get("asset") is not None and not _nonempty_str(p["asset"]):
+        raise ValueError("Invalid asset name")
     seen=set()
     for w in p["workflows"]:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", w["file"]) or w["file"] in seen:
+        if not isinstance(w, dict):
+            raise ValueError("Invalid workflow entry")
+        if not _nonempty_str(w.get("file")) or not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", w["file"]) or w["file"] in seen:
             raise ValueError("Invalid or duplicate workflow")
-        if not w["jobs"] or len(set(w["jobs"])) != len(w["jobs"]):
+        jobs=w.get("jobs")
+        if not isinstance(jobs, list) or not jobs or any(not _nonempty_str(j) for j in jobs) or len(set(jobs)) != len(jobs):
             raise ValueError("Expected jobs must be unique and nonempty")
-        if not w["ref"] or not w["event"]:
+        if not _nonempty_str(w.get("ref")) or not _nonempty_str(w.get("event")):
             raise ValueError("Explicit workflow ref/event required")
         seen.add(w["file"])
-        for job_name, steps in w.get("required_steps",{}).items():
-            if job_name not in w["jobs"] or not isinstance(steps,list) or not steps or any(not isinstance(step,str) or not step for step in steps) or len(set(steps))!=len(steps):
+        req_steps=w.get("required_steps",{})
+        if not isinstance(req_steps, dict):
+            raise ValueError("Invalid required steps")
+        for job_name, steps in req_steps.items():
+            if job_name not in jobs or not isinstance(steps,list) or not steps or any(not _nonempty_str(step) for step in steps) or len(set(steps))!=len(steps):
                 raise ValueError("Invalid required steps")
     if p.get("asset") and p.get("signer") not in seen:
         raise ValueError("Artifact policy requires a configured signer workflow")
@@ -77,35 +95,51 @@ def evaluate_run(policy, sha, tag, runs, jobs_for):
     by_name={}
     for j in jobs:
         by_name.setdefault(j.get("name"),[]).append(j)
-    detail=[{"name":j.get("name"),"status":j.get("status"),"conclusion":j.get("conclusion"),"required_steps":[{"name":st.get("name"),"status":st.get("status"),"conclusion":st.get("conclusion")} for st in j.get("steps",[]) if st.get("name") in policy.get("required_steps",{}).get(j.get("name"),[])]} for j in jobs]
+    def _safe_steps(job_item):
+        raw=job_item.get("steps",[])
+        return [st for st in raw if isinstance(st,dict)] if isinstance(raw,list) else None
+    detail=[{"name":j.get("name"),"status":j.get("status"),"conclusion":j.get("conclusion"),"required_steps":[{"name":st.get("name"),"status":st.get("status"),"conclusion":st.get("conclusion")} for st in (_safe_steps(j) or []) if st.get("name") in policy.get("required_steps",{}).get(j.get("name"),[])]} for j in jobs]
     info["jobs"]=detail
+    first_unknown=None
     for required in policy["jobs"]:
         matches=by_name.get(required,[])
         if len(matches)!=1:
-            return criterion(name,"UNKNOWN","Missing or ambiguous required job: "+required,**info)
+            if first_unknown is None:first_unknown=criterion(name,"UNKNOWN","Missing or ambiguous required job: "+required,**info)
+            continue
         j=matches[0]
         # The attempt-specific endpoint binds jobs with no repeated attempt field.
         if (type(j.get("run_id")) is not int or type(j.get("run_attempt", run["run_attempt"])) is not int
                 or j.get("run_id")!=run["id"] or j.get("head_sha")!=sha
                 or j.get("run_attempt",run["run_attempt"])!=run["run_attempt"]):
-            return criterion(name,"UNKNOWN","Job belongs to a different run, commit or attempt",**info)
+            if first_unknown is None:first_unknown=criterion(name,"UNKNOWN","Job belongs to a different run, commit or attempt",**info)
+            continue
         if j.get("status")!="completed":
-            return criterion(name,"UNKNOWN","Required job is incomplete: "+required,**info)
+            if first_unknown is None:first_unknown=criterion(name,"UNKNOWN","Required job is incomplete: "+required,**info)
+            continue
         if j.get("conclusion")!="success":
             return criterion(name,"FAIL","Required job did not succeed: "+required,**info)
-        for step_name in policy.get("required_steps",{}).get(required,[]):
-            steps=[st for st in j.get("steps",[]) if st.get("name")==step_name]
+        req_steps=policy.get("required_steps",{}).get(required,[])
+        step_items=_safe_steps(j)
+        if req_steps and step_items is None:
+            if first_unknown is None:first_unknown=criterion(name,"UNKNOWN","Required steps unavailable: "+required,**info)
+            continue
+        for step_name in req_steps:
+            steps=[st for st in step_items if st.get("name")==step_name]
             if len(steps)!=1:
-                return criterion(name,"UNKNOWN","Missing or ambiguous required step: "+step_name,**info)
+                if first_unknown is None:first_unknown=criterion(name,"UNKNOWN","Missing or ambiguous required step: "+step_name,**info)
+                continue
             if steps[0].get("status")!="completed":
-                return criterion(name,"UNKNOWN","Required step is incomplete: "+step_name,**info)
+                if first_unknown is None:first_unknown=criterion(name,"UNKNOWN","Required step is incomplete: "+step_name,**info)
+                continue
             if steps[0].get("conclusion")!="success":
                 return criterion(name,"FAIL","Required step did not succeed: "+step_name,**info)
+    if first_unknown is not None:
+        return first_unknown
     return criterion(name,"PASS","All configured jobs and required steps succeeded in this exact attempt",**info)
 
 def asset_key(asset):
     """Identity for comparison, never infer equality from incomplete metadata."""
-    if (not isinstance(asset,dict) or type(asset.get("id")) is not int or asset["id"]<=0
+    if (not isinstance(asset,dict) or not positive_id(asset.get("id"))
             or not isinstance(asset.get("name"),str) or not asset["name"]
             or type(asset.get("size")) is not int or asset["size"]<0
             or not isinstance(asset.get("digest"),str) or not DIGEST.fullmatch(asset["digest"])):

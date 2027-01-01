@@ -477,7 +477,8 @@ class Acceptance(unittest.TestCase):
                     path.write_text("{")
                     with self.assertRaises(urllib.error.HTTPError) as error:
                         self.fetch(url, "report")
-                    self.assertEqual(error.exception.code, 503)
+                    with error.exception as err_resp:
+                        self.assertEqual(err_resp.code, 503)
                     path.write_text(json.dumps([changed]))
                     self.assertEqual(self.fetch(url, "report")[0]["state"], "UNKNOWN")
                 finally:

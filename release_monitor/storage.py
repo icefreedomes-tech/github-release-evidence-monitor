@@ -2,12 +2,23 @@
 import json
 import sqlite3
 from contextlib import contextmanager, closing
+from datetime import datetime, timezone
 from pathlib import Path
 from .domain import view, asset_key
 
-# The collector writes ISO timestamps in UTC. Row IDs only break equal-time ties.
-RECENT = "SELECT payload FROM snapshots WHERE repo=? ORDER BY observed DESC, id DESC"
+# The collector writes canonical UTC timestamps. Row IDs only break equal-time ties.
+RECENT = "SELECT payload FROM snapshots WHERE lower(repo)=lower(?) ORDER BY observed DESC, id DESC"
 WINDOW = 30
+
+
+def canonical_observed(value):
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).isoformat(timespec="microseconds")
+    except (TypeError, ValueError):
+        pass
+    return str(value)
 
 
 def collected(snapshot):
@@ -65,9 +76,11 @@ class Store:
 
     def save(self,s):
         with self.db() as c:
-            c.execute("INSERT INTO snapshots(repo,observed,payload) VALUES(?,?,?)",(s["repo"],s["observed_at"],json.dumps(s)))
+            c.execute("INSERT INTO snapshots(repo,observed,payload) VALUES(?,?,?)",(s["repo"],canonical_observed(s["observed_at"]),json.dumps(s)))
     def proof(self,repo,p):
-        with self.db() as c:c.execute("INSERT OR REPLACE INTO proofs VALUES(?,?)",(repo,json.dumps(p)))
+        with self.db() as c:
+            c.execute("DELETE FROM proofs WHERE lower(repo)=lower(?)",(repo,))
+            c.execute("INSERT INTO proofs VALUES(?,?)",(repo,json.dumps(p)))
     def latest(self,repo):
         with self.db() as c:r=c.execute(RECENT+" LIMIT 1",(repo,)).fetchone()
         return json.loads(r[0]) if r else None
@@ -77,7 +90,7 @@ class Store:
             c.execute("BEGIN")
             observations, baseline = read_window(c.execute(RECENT, (repo,)))
             if not observations:return None
-            p=c.execute("SELECT payload FROM proofs WHERE repo=?",(repo,)).fetchone()
+            p=c.execute("SELECT payload FROM proofs WHERE lower(repo)=lower(?)",(repo,)).fetchone()
         s=observations[0]
         result=view(s,json.loads(p[0]) if p else None)
         timeline = observations + ([baseline] if baseline else [])
