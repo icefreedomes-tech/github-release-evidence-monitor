@@ -109,6 +109,16 @@ Timestamps identify observation time. Release changes include both IDs and commi
 Repository, release and asset identity changes are separate from download deltas.
 Missing identity never implies a delta.
 
+## CI checks
+
+An ordinary branch push or pull request that modifies only the existing
+README.md runs the scope tests and lightweight README validation. Validation checks
+encoding, line endings, fenced code blocks, link syntax, local link targets and
+common secret markers. External links are not fetched. This is not a comprehensive
+secret scan. Any other change, unknown diff, tag push or manual CI dispatch runs the
+full Windows and Linux test matrix. The release packaging and attestation workflow
+always runs its full release checks.
+
 ## Release verification
 
 The source archive is built from an explicit allowlist, without private data,
