@@ -29,7 +29,7 @@ jobs:
     needs: scope
     if: ${{ always() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'docs') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 15 }}
     strategy:
       fail-fast: false
       matrix:
