@@ -119,6 +119,10 @@ secret scan. Any other change, unknown diff, tag push or manual CI dispatch runs
 full Windows and Linux test matrix. The release packaging and attestation workflow
 always runs its full release checks.
 
+The full mutation suite runs all 28 cases. The Windows runner uses at most two
+workers and a 120-second per-case timeout; Linux uses at most four workers and
+60 seconds. A timeout is a failed check, never a detected mutation.
+
 ## Release verification
 
 The source archive is built from an explicit allowlist, without private data,
