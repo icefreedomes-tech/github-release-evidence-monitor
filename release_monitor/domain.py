@@ -1,0 +1,114 @@
+"""Pure release evidence decision rules; never infer readiness from branch HEAD."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+
+SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+def policy_hash(policy):
+    return hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+def validate_policy(p):
+    if not REPO.fullmatch(p["repo"]) or any(x in (".","..") for x in p["repo"].split("/")):
+        raise ValueError("Invalid repository")
+    if not isinstance(p["branch"], str) or not p["branch"]:
+        raise ValueError("Invalid branch")
+    seen=set()
+    for w in p["workflows"]:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", w["file"]) or w["file"] in seen:
+            raise ValueError("Invalid or duplicate workflow")
+        if not w["jobs"] or len(set(w["jobs"])) != len(w["jobs"]):
+            raise ValueError("Expected jobs must be unique and nonempty")
+        if not w["ref"] or not w["event"]:
+            raise ValueError("Explicit workflow ref/event required")
+        seen.add(w["file"])
+        for job_name, steps in w.get("required_steps",{}).items():
+            if job_name not in w["jobs"] or not isinstance(steps,list) or not steps or any(not isinstance(step,str) or not step for step in steps) or len(set(steps))!=len(steps):
+                raise ValueError("Invalid required steps")
+    if p.get("asset") and p.get("signer") not in seen:
+        raise ValueError("Artifact policy requires a configured signer workflow")
+    return p
+
+def criterion(name, state, reason, **evidence):
+    return {"name":name,"state":state,"reason":reason,**evidence}
+
+def evaluate_run(policy, sha, tag, runs, jobs_for):
+    name=policy["file"]
+    ref=policy["ref"].replace("{tag}", tag)
+    expected_path=".github/workflows/"+name
+    candidates=[r for r in runs if r.get("head_sha")==sha and r.get("event")==policy["event"]
+                and r.get("head_branch")==ref and r.get("path")==expected_path]
+    if not candidates:
+        return criterion(name,"UNKNOWN","No exact commit/ref/event workflow run")
+    run=max(candidates,key=lambda r:(r.get("created_at",""),r["id"]))
+    info={"run_id":run["id"],"attempt":run.get("run_attempt"),"url":run.get("html_url"),"commit":sha}
+    if run.get("status")!="completed":
+        return criterion(name,"UNKNOWN","Latest matching run is not complete",**info)
+    if run.get("conclusion")!="success":
+        return criterion(name,"FAIL","Latest exact run did not succeed",**info)
+    if not isinstance(run.get("run_attempt"),int) or run["run_attempt"]<1:
+        return criterion(name,"UNKNOWN","Missing attempt identity",**info)
+    jobs=jobs_for(run["id"],run["run_attempt"])
+    by_name={}
+    for j in jobs:
+        by_name.setdefault(j.get("name"),[]).append(j)
+    detail=[{"name":j.get("name"),"status":j.get("status"),"conclusion":j.get("conclusion"),"required_steps":[{"name":st.get("name"),"status":st.get("status"),"conclusion":st.get("conclusion")} for st in j.get("steps",[]) if st.get("name") in policy.get("required_steps",{}).get(j.get("name"),[])]} for j in jobs]
+    info["jobs"]=detail
+    for required in policy["jobs"]:
+        matches=by_name.get(required,[])
+        if len(matches)!=1:
+            return criterion(name,"UNKNOWN","Missing or ambiguous required job: "+required,**info)
+        j=matches[0]
+        if j.get("run_id")!=run["id"] or j.get("head_sha")!=sha or j.get("run_attempt",run["run_attempt"])!=run["run_attempt"]:
+            return criterion(name,"UNKNOWN","Job belongs to a different run, commit or attempt",**info)
+        if j.get("status")!="completed" or j.get("conclusion")!="success":
+            return criterion(name,"FAIL","Required job did not succeed: "+required,**info)
+        for step_name in policy.get("required_steps",{}).get(required,[]):
+            steps=[st for st in j.get("steps",[]) if st.get("name")==step_name]
+            if len(steps)!=1:
+                return criterion(name,"UNKNOWN","Missing or ambiguous required step: "+step_name,**info)
+            if steps[0].get("status")!="completed" or steps[0].get("conclusion")!="success":
+                return criterion(name,"FAIL","Required step did not succeed: "+step_name,**info)
+    return criterion(name,"PASS","All configured jobs and required steps succeeded in this exact attempt",**info)
+
+def identity(snapshot):
+    rel=snapshot.get("release") or {}
+    asset=snapshot.get("selected_asset") or {}
+    return [snapshot.get("repo_id"),rel.get("id"),rel.get("tag"),rel.get("sha"),asset.get("id"),asset.get("name"),asset.get("size"),asset.get("digest"),snapshot.get("policy_hash")]
+
+def aggregate(criteria):
+    states=[c["state"] for c in criteria]
+    if "NOT_PUBLISHED" in states:return "NOT_PUBLISHED"
+    if "FAIL" in states:return "FAIL"
+    if "STALE" in states:return "STALE"
+    if states and all(s=="PASS" for s in states):return "PASS"
+    return "UNKNOWN"
+
+def view(snapshot, proof=None, max_age=3600, at=None, proof_max_age=7*86400):
+    s=json.loads(json.dumps(snapshot))
+    criteria=s["criteria"]
+    if s.get("selected_asset"):
+        if proof and proof.get("identity")==identity(s):
+            try:
+                age=((at or datetime.now(timezone.utc))-datetime.fromisoformat(proof["verified_at"])).total_seconds()
+            except (TypeError,ValueError,KeyError):
+                age=-1
+            if 0<=age<=proof_max_age:
+                criteria.append(criterion("Artifact provenance","PASS","Actual bytes, expected SHA-256 and GitHub CLI source/ref/signer verification",verified_at=proof["verified_at"],verifier=proof["verifier"]))
+            else:
+                criteria.append(criterion("Artifact provenance","STALE","Previous proof is no longer fresh"))
+        else:
+            criteria.append(criterion("Artifact provenance","UNKNOWN","No fresh independent verification of these bytes and identity"))
+    try:
+        age=((at or datetime.now(timezone.utc))-datetime.fromisoformat(s["observed_at"])).total_seconds()
+    except (ValueError,TypeError,KeyError):
+        age=-1
+    s["state"]=aggregate(criteria)
+    if not 0<=age<=max_age:
+        s["state"]="STALE"
+    return s

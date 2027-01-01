@@ -1,0 +1,118 @@
+[
+  {
+    "repo": "icefreedomes-tech/whoop-mcp",
+    "branch": "main",
+    "workflows": [
+      {
+        "file": "ci.yml",
+        "ref": "main",
+        "event": "push",
+        "jobs": [
+          "Docker Image",
+          "Test, Lint & Build (ubuntu-latest, 22.x)",
+          "Test, Lint & Build (ubuntu-latest, 24.x)",
+          "Test, Lint & Build (windows-latest, 22.x)",
+          "Test, Lint & Build (windows-latest, 24.x)"
+        ],
+        "required_steps": {
+          "Docker Image": [
+            "Build the image",
+            "Start it until it is healthy, and stop it"
+          ],
+          "Test, Lint & Build (ubuntu-latest, 22.x)": [
+            "Type check",
+            "Lint",
+            "Check formatting",
+            "Test with coverage",
+            "Test Dot Bridge",
+            "Audit production dependencies",
+            "Build"
+          ],
+          "Test, Lint & Build (ubuntu-latest, 24.x)": [
+            "Type check",
+            "Lint",
+            "Test",
+            "Test Dot Bridge",
+            "Build"
+          ],
+          "Test, Lint & Build (windows-latest, 22.x)": [
+            "Type check",
+            "Lint",
+            "Test",
+            "Test Dot Bridge",
+            "Build"
+          ],
+          "Test, Lint & Build (windows-latest, 24.x)": [
+            "Type check",
+            "Lint",
+            "Test",
+            "Test Dot Bridge",
+            "Build"
+          ]
+        }
+      },
+      {
+        "file": "release.yml",
+        "ref": "{tag}",
+        "event": "push",
+        "jobs": [
+          "Build and verify release bundle",
+          "Attest the release candidate",
+          "Verify and publish GitHub Release"
+        ],
+        "required_steps": {
+          "Build and verify release bundle": [
+            "Check release version",
+            "Type check",
+            "Lint",
+            "Test",
+            "Build",
+            "Package public source and build",
+            "Upload the release candidate"
+          ],
+          "Attest the release candidate": [
+            "Generate provenance"
+          ],
+          "Verify and publish GitHub Release": [
+            "Verify provenance before publication",
+            "Create a draft release with the verified asset"
+          ]
+        }
+      }
+    ],
+    "asset": "whoop-mcp-release.tar.gz",
+    "signer": "release.yml"
+  },
+  {
+    "repo": "icefreedomes-tech/image-studio-mcp",
+    "branch": "main",
+    "workflows": [
+      {
+        "file": "ci.yml",
+        "ref": "{tag}",
+        "event": "push",
+        "jobs": [
+          "Python 3.12 (windows-latest)",
+          "Python 3.12 (ubuntu-latest)",
+          "dependency-audit",
+          "docker-build",
+          "Package exact reviewed source",
+          "Attest reviewed source",
+          "Verify source provenance"
+        ],
+        "required_steps": {
+          "Python 3.12 (windows-latest)": [
+            "Run python -m pip check",
+            "Run python -m pytest -q -p no:cacheprovider"
+          ],
+          "Python 3.12 (ubuntu-latest)": [
+            "Run python -m pip check",
+            "Run python -m pytest -q -p no:cacheprovider"
+          ]
+        }
+      }
+    ],
+    "asset": "image-studio-mcp-source.tar.gz",
+    "signer": "ci.yml"
+  }
+]

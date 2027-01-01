@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+.env
+research/competitors-2026-12-31/sources/
+dist/
+research/
+PROJECT_PLAN.md
+MARKET_REVIEW.md
+MARKET_REVIEW_2.md
+IMPLEMENTATION_PLAN.md
+MVP_VALIDATION.md
+MVP_SHA256SUMS.txt
+RELEASE_VALIDATION.md

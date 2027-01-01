@@ -1,0 +1,34 @@
+"""Build a reproducible local source ZIP from an explicit publication allowlist."""
+from pathlib import Path
+import argparse
+import hashlib
+import zipfile
+
+ROOT=Path(__file__).resolve().parents[1]
+FILES=(
+    "README.md","LICENSE","watchlist.json","start-monitor.ps1",
+    "release_monitor/__init__.py","release_monitor/__main__.py","release_monitor/domain.py",
+    "release_monitor/github.py","release_monitor/storage.py","release_monitor/verify.py",
+    "web/index.html","web/app.js","web/style.css",
+    "tests/test_evidence.py","tests/test_completion.py","tests/test_package.py","tests/mutation_check.py",
+    "scripts/package_release.py",
+)
+def build(root,output):
+    root=Path(root).resolve()
+    output=Path(output).resolve()
+    output.parent.mkdir(parents=True,exist_ok=True)
+    with zipfile.ZipFile(output,"w",compression=zipfile.ZIP_STORED) as z:
+        for name in sorted(FILES):
+            f=root/name
+            if not f.is_file() or f.is_symlink() or f.resolve()!=f:
+                raise ValueError("Unexpected source layout: "+name)
+            info=zipfile.ZipInfo(name,date_time=(1980,1,1,0,0,0))
+            info.create_system=3
+            info.external_attr=0o100644<<16
+            z.writestr(info,f.read_bytes(),compress_type=zipfile.ZIP_STORED)
+    with output.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+if __name__=="__main__":
+    a=argparse.ArgumentParser()
+    a.add_argument("output")
+    args=a.parse_args()
+    print(build(ROOT,args.output),Path(args.output).name)
