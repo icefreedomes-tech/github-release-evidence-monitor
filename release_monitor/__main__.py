@@ -41,25 +41,47 @@ class PolicyUnavailable(Exception):
     pass
 
 
+class RefreshGate:
+    """Serialize admission only. A refusal or a slow reply is never an active refresh."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = False
+        self.last_start = None
+
+    def run(self, minimum, collect):
+        with self.lock:
+            if self.running:
+                return {"error": "Refresh already running"}, 409
+            start = time.monotonic()
+            if self.last_start is not None and start - self.last_start < minimum:
+                return {"error": f"Wait at least {minimum} seconds between refreshes"}, 429
+            self.last_start = start
+            self.running = True
+        try:
+            return collect(), 200
+        finally:
+            with self.lock:
+                self.running = False
+
+
 def make_server(ps,store,port,interval=0):
     def current():
         try:
             return ps() if callable(ps) else ps
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise PolicyUnavailable from exc
-    lock=threading.Lock()
-    last_refresh=[-1e9]
+    gate = RefreshGate()
     api=GitHub()
     def run_refresh():
-        last_refresh[0]=time.monotonic()
         return refresh(current(),store,api)
+    def refresh_report():
+        return {"requests": run_refresh(), "report": reports(current(), store)}
     def timed():
         while True:
             time.sleep(interval)
-            if time.monotonic()-last_refresh[0]<interval or not lock.acquire(False):continue
-            try:run_refresh()
+            try:gate.run(interval, run_refresh)
             except Exception:print("Scheduled refresh failed",flush=True)
-            finally:lock.release()
     class Handler(BaseHTTPRequestHandler):
         def handle_one_request(self):
             try:
@@ -94,12 +116,8 @@ def make_server(ps,store,port,interval=0):
             if not self.allowed_host() or origin!=f"http://{self.headers.get('Host')}" or self.headers.get("X-Release-Monitor")!="refresh" or self.headers.get("Content-Length","0")!="0":
                 return self.json({"error":"Local dashboard refresh only"},403)
             if self.path!="/api/refresh":return self.json({"error":"Not found"},404)
-            if not lock.acquire(False):return self.json({"error":"Refresh already running"},409)
-            try:
-                if time.monotonic()-last_refresh[0]<60:
-                    return self.json({"error":"Wait at least 60 seconds between refreshes"},429)
-                return self.json({"requests":run_refresh(),"report":reports(current(),store)})
-            finally:lock.release()
+            body, status = gate.run(60, refresh_report)
+            self.json(body, status)
     if interval and interval<1800:raise ValueError("Minimum automatic refresh interval is 1800 seconds")
     srv=ThreadingHTTPServer(("127.0.0.1",port),Handler)
     if interval:

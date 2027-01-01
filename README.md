@@ -23,8 +23,13 @@ Missing evidence is UNKNOWN. A branch HEAD is separately displayed.
 The server reads the watchlist for each report, export and refresh. Each collection
 uses one policy revision. An edited policy requires a new observation. An unreadable
 watchlist makes current evidence unavailable until the file is corrected.
-Manual dashboard refreshes are at least 60 seconds apart. The PowerShell launcher
-serves stored data immediately and waits 30 minutes for the first scheduled refresh.
+The dashboard returns HTTP 409 for a refresh while a manual or scheduled
+collection is running, including preparation of its report. Once that work
+finishes, a manual request within 60 seconds of the last accepted start returns
+HTTP 429. At 60 seconds a new start is allowed. Sending a response does not
+keep a collection active. Rejected requests do not restart the timer.
+The PowerShell launcher serves stored data immediately and waits 30 minutes
+for the first scheduled refresh.
 
 ## Evidence and limits
 

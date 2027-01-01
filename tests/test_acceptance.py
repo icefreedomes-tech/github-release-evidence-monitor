@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from unittest.mock import patch
 import urllib.request
 import urllib.error
@@ -41,7 +43,6 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(view(s, proof)["state"], "STALE")
 
     def test_overlapping_clients_reserve_only_available_calls(self):
-        from concurrent.futures import ThreadPoolExecutor
         from release_monitor.budget import LIMITS, reserve, BudgetLimit
         def claim(_):
             try:
@@ -375,6 +376,87 @@ class Acceptance(unittest.TestCase):
         self.db.save(self.snapshot)
         self.db.proof(self.repo, dict(identity=identity(self.snapshot), binding_version=2,
                                       verified_at=now(), verifier="fixture"))
+
+    @contextmanager
+    def dashboard(self, api):
+        with patch.object(ui, "GitHub", return_value=api), patch.object(ui, "time") as clock:
+            clock.monotonic.return_value = 0
+            with ui.make_server([POL], self.db, 0) as srv:
+                thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": .02})
+                thread.start()
+                try:
+                    yield f"http://127.0.0.1:{srv.server_port}", srv.RequestHandlerClass, clock
+                finally:
+                    srv.shutdown()
+                    thread.join(3)
+
+    def assert_rejected(self, url, status):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.fetch(url, "refresh")
+        with caught.exception as response:
+            self.assertEqual(response.code, status)
+            self.assertTrue(json.load(response)["error"])
+
+    def test_refresh_response_delivery_does_not_hold_collection_lock(self):
+        for held_status in (200, 429):
+            with self.subTest(held_status=held_status):
+                self.check_delayed_reply(held_status)
+
+    def check_delayed_reply(self, held_status):
+        api = FixtureAPI()
+        written, resume, done = threading.Event(), threading.Event(), threading.Event()
+        with self.dashboard(api) as (url, handler, clock):
+            send = handler.send_bytes
+
+            def delayed(request, data, kind, code=200, download=False):
+                send(request, data, kind, code, download)
+                # The full response is readable before the handler returns.
+                if code == held_status and not written.is_set():
+                    written.set()
+                    resume.wait(10)
+                    done.set()
+
+            with patch.object(handler, "send_bytes", delayed):
+                try:
+                    first = self.fetch(url, "refresh")
+                    self.assertGreater(first["requests"], 0)
+                    if held_status == 429:
+                        self.assert_rejected(url, 429)
+                    self.assertTrue(written.wait(3))
+                    clock.monotonic.return_value = 59.999
+                    self.assert_rejected(url, 429)
+                    self.assertEqual(len(api.paths), first["requests"])
+                    clock.monotonic.return_value = 60
+                    self.assertEqual(self.fetch(url, "refresh")["requests"], first["requests"])
+                    self.assertEqual(len(api.paths), 2 * first["requests"])
+                    self.assertFalse(done.is_set())
+                finally:
+                    resume.set()
+                    done.wait(3)
+
+    def test_refresh_conflict_only_while_collecting(self):
+        api = FixtureAPI()
+        entered, resume = threading.Event(), threading.Event()
+        get = api.get
+
+        def blocked(path):
+            entered.set()
+            resume.wait(10)
+            return get(path)
+
+        with self.dashboard(api) as (url, _, clock), patch.object(api, "get", side_effect=blocked) as read:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(self.fetch, url, "refresh")
+                try:
+                    self.assertTrue(entered.wait(3))
+                    for elapsed in (0, 60):
+                        clock.monotonic.return_value = elapsed
+                        self.assert_rejected(url, 409)
+                    read.assert_called_once()
+                finally:
+                    resume.set()
+                self.assertEqual(first.result(timeout=3)["requests"], read.call_count)
+            self.assertEqual(len(self.db.report(self.repo)["history"]), 2)
 
     def test_running_policy(self):
         path = self.root / "watch.json"
