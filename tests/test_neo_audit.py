@@ -257,6 +257,54 @@ class GitHubAndTransportAuditTests(unittest.TestCase):
             with patch("release_monitor.github.time.time", return_value=10061):
                 budget.reserve(st, "rest")
 
+    def test_long_lived_client_resumes_after_recover_pause_without_restart(self):
+        # Single long-lived GitHub instance (as used by serve) must reload pause state
+        # from SQLite on begin_refresh so recover-pause takes effect without restart.
+        with tempfile.TemporaryDirectory() as d:
+            st = storage.Store(Path(d) / "live.sqlite3")
+            with st.db() as c:
+                c.execute("INSERT INTO monitor_state VALUES ('pause', 999999999999)")
+            client = github.GitHub()
+            fake = Mock()
+            fake.open.return_value.__enter__ = Mock(return_value=Mock(headers={}, read=Mock(return_value=b"{}")))
+            fake.open.return_value.__exit__ = Mock(return_value=False)
+            client.opener = fake
+            with patch("release_monitor.github.time.time", return_value=10000):
+                client.begin_refresh(st)
+                with self.assertRaises(github.ApiError) as halted:
+                    client.get("/repos/example/project")
+                self.assertEqual(halted.exception.details["kind"], "invalid_quota_pause")
+                fake.open.assert_not_called()
+
+            # Operator runs recover-pause in a separate Store handle.
+            other_process_store = storage.Store(st.path)
+            self.assertEqual(other_process_store.recover_pause(now_ts=10000), 10060)
+
+            # Before the 60s safety floor, the same client must still refuse requests.
+            with patch("release_monitor.github.time.time", return_value=10030):
+                client.begin_refresh(st)
+                with self.assertRaises(github.ApiError) as cooling:
+                    client.get("/repos/example/project")
+                self.assertEqual(cooling.exception.details["kind"], "rate_limited")
+                self.assertEqual(cooling.exception.details["retry_at"], 10060)
+                fake.open.assert_not_called()
+
+            # After the 60s cooldown, the same client resumes without process restart.
+            with patch("release_monitor.github.time.time", return_value=10061):
+                client.begin_refresh(st)
+                self.assertEqual(client.get("/repos/example/project")[0], {})
+                fake.open.assert_called_once()
+
+            # A valid active pause written externally is still honored by the same client.
+            other_process_store.pause_until(13600)
+            with patch("release_monitor.github.time.time", return_value=10070):
+                client.begin_refresh(st)
+                with self.assertRaises(github.ApiError) as valid_pause:
+                    client.get("/repos/example/project")
+                self.assertEqual(valid_pause.exception.details["kind"], "rate_limited")
+                self.assertEqual(valid_pause.exception.details["retry_at"], 13600)
+                fake.open.assert_called_once()
+
     def test_cli_recover_pause_refuses_valid_pause_and_recovers_invalid(self):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

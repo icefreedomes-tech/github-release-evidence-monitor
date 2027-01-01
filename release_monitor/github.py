@@ -79,7 +79,7 @@ class GitHub:
         self.requests=0
         self.store = store
         if store is not None:
-            self.defer_until = max(self.defer_until, store.state("pause"))
+            self.defer_until = store.state("pause")
             self.pause_invalid = bool(store.state("pause_invalid")) or self.defer_until > time.time() + MAX_SANE_PAUSE
     def _quota(self,rate,limited=False):
         if not limited and rate.get("remaining")!=0:return
