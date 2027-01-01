@@ -14,7 +14,7 @@ FILES=(
     "release_monitor/upgrade.sql","release_monitor/downgrade.sql",
     "tests/test_acceptance.py",
     "web/index.html","web/app.js","web/style.css",
-    "tests/test_evidence.py","tests/test_completion.py","tests/test_package.py","tests/test_final_audit.py","tests/test_premerge_audit.py","tests/test_proof_binding.py","tests/test_frontend.cjs","tests/mutation_check.py",
+    "tests/test_evidence.py","tests/test_completion.py","tests/test_package.py","tests/test_final_audit.py","tests/test_premerge_audit.py","tests/test_proof_binding.py","tests/test_neo_audit.py","tests/test_frontend.cjs","tests/mutation_check.py",
     "scripts/package_release.py",
 )
 def build(root,output):

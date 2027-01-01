@@ -1,6 +1,8 @@
 """Run controlled evidence and collection mutations in isolated copies."""
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import os
 from pathlib import Path
-import tempfile, shutil, subprocess, sys
+import tempfile, shutil, subprocess, sys, time
 root=Path(__file__).resolve().parents[1]
 mutants={
 "ignore exact commit":('"head_sha": sha, "event": policy["event"]','"event": policy["event"]'),
@@ -40,26 +42,48 @@ additional={
 }
 # The gap mutant must retain the old behavior of skipping incomplete pairs.
 additional["forget change across collection gap"]=("storage.py",'for old,new in zip(complete[1:],complete[:-1]):','for old,new in zip(newest_first[1:],newest_first[:-1]):\n        if any(c["name"]=="Collection" for c in old["criteria"]+new["criteria"]):continue')
+def _run_mutant(spec):
+    name, module, before, after = spec
+    src=(root/"release_monitor"/module).read_text(encoding="utf-8")
+    assert src.count(before)==1,(name,"mutation target not unique")
+    started=time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="release-monitor-mutation-") as d:
+        target=Path(d)
+        for file in ("README.md","LICENSE","watchlist.json","start-monitor.ps1"):
+            shutil.copy2(root/file,target/file)
+        for folder in ("release_monitor","tests","web","scripts"):
+            shutil.copytree(root/folder,target/folder,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+        (target/"release_monitor"/module).write_text(src.replace(before,after,1),encoding="utf-8")
+        try:
+            run=subprocess.run([sys.executable,"-B","-m","unittest","discover","-s","tests"],cwd=target,capture_output=True,text=True,timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            tail=(exc.stderr or "")[-500:] if isinstance(exc.stderr,str) else ""
+            return name, False, round(time.monotonic()-started,2), f"TIMEOUT after 60s {tail}"
+        elapsed=round(time.monotonic()-started,2)
+        if run.returncode!=0 and "FAIL:" in run.stderr and "FAILED (failures=" in run.stderr and "errors=" not in run.stderr:
+            return name, True, elapsed, ""
+        return name, False, elapsed, run.stderr[-500:]
+
 def main():
     survived=[]
     cases={name:("domain.py",before,after) for name,(before,after) in mutants.items()}
     cases.update(additional)
-    for name,(module,before,after) in cases.items():
-        src=(root/"release_monitor"/module).read_text(encoding="utf-8")
-        assert src.count(before)==1,(name,"mutation target not unique")
-        with tempfile.TemporaryDirectory(prefix="release-monitor-mutation-") as d:
-            target=Path(d)
-            for file in ("README.md","LICENSE","watchlist.json","start-monitor.ps1"):
-                shutil.copy2(root/file,target/file)
-            for folder in ("release_monitor","tests","web","scripts"):
-                shutil.copytree(root/folder,target/folder,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
-            (target/"release_monitor"/module).write_text(src.replace(before,after,1),encoding="utf-8")
-            run=subprocess.run([sys.executable,"-B","-m","unittest","discover","-s","tests"],cwd=target,capture_output=True,text=True,timeout=60)
-            if run.returncode!=0 and "FAIL:" in run.stderr and "FAILED (failures=" in run.stderr and "errors=" not in run.stderr:
-                print("DETECTED",name)
-            else:
-                print("SURVIVED OR INVALID",name,run.stderr[-500:])
-                survived.append(name)
-    print(f"{len(cases)-len(survived)}/{len(cases)} controlled mutations detected")
+    specs=[(name,module,before,after) for name,(module,before,after) in cases.items()]
+    workers=max(1,min(os.cpu_count() or 2,4))
+    results={}
+    started=time.monotonic()
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures=[pool.submit(_run_mutant,spec) for spec in specs]
+        for fut in as_completed(futures):
+            name, detected, elapsed, detail = fut.result()
+            results[name]=(detected,elapsed,detail)
+    for name in cases:
+        detected, elapsed, detail = results[name]
+        if detected:
+            print(f"DETECTED {name} ({elapsed:.2f}s)")
+        else:
+            print(f"SURVIVED OR INVALID {name} ({elapsed:.2f}s) {detail}")
+            survived.append(name)
+    print(f"{len(cases)-len(survived)}/{len(cases)} controlled mutations detected in {time.monotonic()-started:.2f}s (workers={workers})")
     return bool(survived)
 if __name__=="__main__":raise SystemExit(main())
