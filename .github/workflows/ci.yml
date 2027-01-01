@@ -6,7 +6,28 @@ on:
 permissions:
   contents: read
 jobs:
+  scope:
+    name: Classify changes and check README
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - run: python -B -m unittest discover -s .github/tests -v
+      - id: scope
+        run: python -B .github/scripts/docs_ci.py classify
+      - if: steps.scope.outputs.mode == 'docs'
+        run: python -B .github/scripts/docs_ci.py validate
   tests:
+    needs: scope
+    if: ${{ always() && (needs.scope.result != 'success' || needs.scope.outputs.mode != 'docs') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
