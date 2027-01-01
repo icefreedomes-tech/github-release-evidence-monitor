@@ -37,12 +37,17 @@ for the first scheduled refresh.
   defect-free. FAIL means a configured check did not succeed. UNKNOWN means
   evidence is missing or incomplete. STALE means refresh or verification is due.
 - Exact release tag, commit, asset ID, SHA-256, signer and policy bind a proof.
-  The verified certificate repository ID and statement subject digest must also match. Older stored proof records need a fresh verification. Metadata is not cryptographic verification. The local file is explicitly
+  Verification requests SLSA provenance v1 (`--predicate-type https://slsa.dev/provenance/v1`)
+  and denies self-hosted runners (`--deny-self-hosted-runners`), so multi-attestation
+  bundles (for example provenance plus SBOM) are accepted when the SLSA v1 certificate
+  repository ID and statement subject digest match. Older stored proof records need a fresh verification. Metadata is not cryptographic verification. The local file is explicitly
   selected by the operator and limited to 100 MiB. No automatic asset downloads or execution.
 - A fresh observation lasts one hour; a native artifact proof lasts seven days.
   A changed asset or policy does not inherit a pass.
-- A 403 alone does not establish a quota error. Numeric reset and retry values
-  determine a pause shared across restarts and processes using the same database.
+- A 403 alone does not establish a quota error. Numeric reset/retry values and
+  HTTP-date `Retry-After` headers determine a pause capped at one hour and shared
+  across restarts and processes using the same database.
+  Repository lookups are case-insensitive.
   Last-known releases are historical. An interrupted read leaves evidence incomplete.
 - Public GitHub only. Up to ten distinct repositories, 40 requests per refresh,
   eight pages per collection. A longer interval does not increase a single pass.

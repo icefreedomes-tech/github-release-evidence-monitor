@@ -64,3 +64,30 @@ test('history labels identify asset and repository changes without fabricated do
  for(const label of ['Asset added: new.zip','Asset removed: old.zip','Asset identity changed: changed.zip','Repository identity changed'])assert.match(labels,new RegExp(label.replace('.', '\\.')));
  assert.doesNotMatch(labels,/undefined downloads/);
 });
+test('non-github links are not given an href',async()=>{
+ const report=[{repo:'example/project',state:'UNKNOWN',release:{tag:'v1',sha:'a'.repeat(40),url:'javascript:alert(1)'},criteria:[{name:'ci.yml',state:'UNKNOWN',reason:'x',url:'https://evil.example/run',run_id:1,attempt:1}],assets:[]}];
+ const f=fixture(async()=>({ok:true,json:async()=>report}));f.run();await vm.runInContext('load()',f.ctx);
+ const links=[];const walk=el=>{if(el.href!==undefined)links.push(el.href);for(const c of el.children)walk(c);};
+ walk(f.nodes.get('projects'));
+ for(const href of links)assert.equal(new URL(href).origin,'https://github.com');
+});
+test('incomplete required step renders status and pending conclusion',async()=>{
+ const report=[{repo:'example/project',state:'UNKNOWN',criteria:[{name:'ci.yml',state:'UNKNOWN',reason:'incomplete',jobs:[{name:'build',status:'completed',conclusion:'success',required_steps:[{name:'Test',status:'in_progress',conclusion:null}]}]}],assets:[]}];
+ const f=fixture(async()=>({ok:true,json:async()=>report}));f.run();await vm.runInContext('load()',f.ctx);
+ const flatten=x=>[x.textContent,...x.children.flatMap(flatten)];
+ const text=flatten(f.nodes.get('projects')).join(' ');
+ assert.ok(text.includes('Test · in_progress / pending'),text);
+ assert.ok(!text.includes('Test · null'),text);
+});
+test('refresh failure surfaces server error message and uses clean loading text',async()=>{
+ for(const [status,msg] of [[409,'Refresh already running'],[429,'Wait at least 60 seconds between refreshes'],[503,'Watchlist unavailable or invalid']]){
+  let sawLoading='';
+  const f=fixture(async(url,opts)=>{
+   if(opts?.method==='POST'){sawLoading=f.nodes.get('notice').textContent;return {ok:false,status,json:async()=>({error:msg})};}
+   return {ok:true,json:async()=>[]};
+  });
+  f.run();await f.nodes.get('refresh').onclick();
+  assert.equal(sawLoading,'Refreshing public GitHub evidence...');
+  assert.ok(f.nodes.get('notice').textContent.includes(msg),f.nodes.get('notice').textContent);
+ }
+});
