@@ -125,4 +125,7 @@ archive with GitHub CLI against the repository and tag commit, and compare the
 SHA-256 with the published checksum. An unsigned local build is not an attested
 release. See [GitHub's attestation documentation](https://docs.github.com/en/actions/concepts/security/artifact-attestations).
 
+Download the [verified v0.2.0 release](https://github.com/icefreedomes-tech/github-release-evidence-monitor/releases/tag/v0.2.0), including the archive and SHA-256 checksums.
+
+Author and maintainer: [Alexey Eliseev](https://github.com/icefreedomes-tech).
 Contact: alex@eliseev.dev. License: MIT.
