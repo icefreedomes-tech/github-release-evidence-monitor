@@ -5,7 +5,7 @@ import time
 import urllib.request
 import urllib.error
 from urllib.parse import quote, urlsplit, parse_qs
-from .domain import SHA, DIGEST, now, criterion, policy_hash, evaluate_run
+from .domain import SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run
 
 BASE="https://api.github.com"
 class ApiError(Exception):
@@ -124,6 +124,31 @@ def resolve_tag(api,base,tag):
         obj=api.one(base+"/git/tags/"+sha)["object"]
     raise ApiError(0,"Tag does not resolve to a commit")
 
+def stable_release_key(r):
+    if (not isinstance(r,dict) or r.get("draft") is not False or r.get("prerelease") is not False
+            or not isinstance(r.get("published_at"),str) or not r["published_at"]
+            or not isinstance(r.get("tag_name"),str) or not r["tag_name"]
+            or type(r.get("id")) is not int or r["id"]<=0):
+        raise ApiError(0,"Latest release is not confirmed stable")
+    return (r["id"],r["tag_name"],r["published_at"])
+
+def confirm_release(api,base,r,sha,selected):
+    """Re-read the release identity and required asset after collection.
+
+    This is two-point consistency evidence, not an atomic GitHub transaction.
+    A counter change is allowed; metadata drift or unavailable evidence is not.
+    """
+    if stable_release_key(api.one(base+"/releases/latest"))!=stable_release_key(r):
+        raise ApiError(0,"Release identity changed during collection")
+    if resolve_tag(api,base,r["tag_name"])!=sha:
+        raise ApiError(0,"Tag commit changed during collection")
+    if selected:
+        fresh=api.one(base+f"/releases/assets/{selected['id']}")
+        if asset_key(fresh)!=asset_key(selected):
+            raise ApiError(0,"Required asset identity changed during collection")
+        return fresh.get("download_count")
+    return None
+
 def observe(api,p):
     base="/repos/"+p["repo"]
     s={"repo":p["repo"],"policy_hash":policy_hash(p),"observed_at":now(),"release":None,"criteria":[],"assets":[]}
@@ -148,13 +173,14 @@ def observe(api,p):
                 raise ApiError(0,"Release collection missing status flags")
             if any(not x["draft"] and not x["prerelease"] for x in releases):
                 raise ApiError(0,"Latest release inconsistent with collection")
+            try:api.one(base+"/releases/latest")
+            except ApiError as final:
+                if final.status!=404:raise
+            else:raise ApiError(0,"Latest release changed during collection")
             c.append(criterion("Stable release","NOT_PUBLISHED","No published stable release in complete collection"))
+            s["observed_at"]=now()
             return s
-        if (not isinstance(r,dict) or r.get("draft") is not False or r.get("prerelease") is not False
-                or not isinstance(r.get("published_at"),str) or not r["published_at"]
-                or not isinstance(r.get("tag_name"),str) or not r["tag_name"]
-                or type(r.get("id")) is not int or r["id"]<=0):
-            raise ApiError(0,"Latest release is not confirmed stable")
+        stable_release_key(r)
         tag=r["tag_name"]
         sha=resolve_tag(api,base,tag)
         s["release"]={"id":r["id"],"tag":tag,"sha":sha,"published_at":r["published_at"],"url":"https://github.com/"+p["repo"]+"/releases/tag/"+q(tag)}
@@ -164,8 +190,15 @@ def observe(api,p):
         if not p["workflows"]:c.append(criterion("CI policy","NOT_CONFIGURED","Required workflows and jobs not configured"))
         for w in p["workflows"]:
             try:
-                runs=api.pages(base+"/actions/workflows/"+q(w["file"])+"/runs?head_sha="+sha,"workflow_runs")
-                c.append(evaluate_run(w,sha,tag,runs,lambda rid,attempt:api.pages(base+f"/actions/runs/{rid}/attempts/{attempt}/jobs","jobs")))
+                endpoint=base+"/actions/workflows/"+q(w["file"])+"/runs?head_sha="+sha
+                runs=api.pages(endpoint,"workflow_runs")
+                result=evaluate_run(w,sha,tag,runs,lambda rid,attempt:api.pages(base+f"/actions/runs/{rid}/attempts/{attempt}/jobs","jobs"))
+                if result["state"]=="PASS":
+                    final=matching_run(w,sha,tag,api.pages(endpoint,"workflow_runs"))
+                    if (not final or final.get("id")!=result["run_id"] or final.get("run_attempt")!=result["attempt"]
+                            or final.get("status")!="completed" or final.get("conclusion")!="success"):
+                        result=criterion(w["file"],"UNKNOWN","Latest matching workflow attempt changed during collection")
+                c.append(result)
             except ApiError as e:
                 c.append(criterion(w["file"],"UNKNOWN",str(e),diagnostic=e.details))
             except (AttributeError,KeyError,ValueError,TypeError):
@@ -173,13 +206,21 @@ def observe(api,p):
         matches=[a for a in s["assets"] if a["name"]==p.get("asset")]
         if not p.get("asset"):
             c.append(criterion("Asset policy","NOT_CONFIGURED","No required asset configured"))
-        elif (len(matches)!=1 or type(matches[0].get("id")) is not int or matches[0]["id"]<=0
-                or type(matches[0].get("size")) is not int or matches[0]["size"]<0
-                or not isinstance(matches[0].get("digest"),str) or not DIGEST.fullmatch(matches[0]["digest"])):
+        elif len(matches)!=1 or asset_key(matches[0]) is None:
             c.append(criterion("Asset identity","UNKNOWN","Required asset or GitHub digest missing/ambiguous"))
         else:
             s["selected_asset"]=matches[0]
             c.append(criterion("Asset metadata","PASS","Published asset ID and SHA-256 present (not cryptographic proof)"))
+        selected=s.get("selected_asset")
+        try:
+            count=confirm_release(api,base,r,sha,selected)
+        except (ApiError,AttributeError,KeyError,TypeError,ValueError):
+            # Never present a partially collected prior identity as a new release.
+            s.pop("selected_asset",None);s["release"]=None;s["assets"]=[];c.clear()
+            raise
+        if selected:
+            selected["download_count"]=count if type(count) is int and count>=0 else None
+        c.append(criterion("Collection consistency","PASS","Release, tag and configured asset rechecked after collection"))
     except ApiError as e:
         c.append(criterion("Collection","UNKNOWN",str(e),diagnostic=e.details))
     except (AttributeError,KeyError,TypeError,ValueError):

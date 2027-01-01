@@ -13,8 +13,8 @@ def api_for(repo=None, release=None, assets=None):
     api=Mock()
     r={"id":1,"tag_name":"v1","draft":False,"prerelease":False,"published_at":"2027-01-01T10:00:00Z"}
     a=[{"id":5,"name":"file.tar","size":4,"digest":"sha256:"+"f"*64,"download_count":2}]
-    api.one.side_effect=[repo if repo is not None else {"id":100,"private":False,"full_name":p["repo"]},{"sha":SHA},release if release is not None else r,{"object":{"type":"commit","sha":SHA}}]
-    api.pages.side_effect=[assets if assets is not None else a,[RUN],[job("test"),job("build")]]
+    api.one.side_effect=[repo if repo is not None else {"id":100,"private":False,"full_name":p["repo"]},{"sha":SHA},release if release is not None else r,{"object":{"type":"commit","sha":SHA}},release if release is not None else r,{"object":{"type":"commit","sha":SHA}},(assets if assets is not None else a)[0]]
+    api.pages.side_effect=[assets if assets is not None else a,[RUN],[job("test"),job("build")],[RUN]]
     return api
 
 class FinalAudit(unittest.TestCase):
@@ -52,7 +52,7 @@ class FinalAudit(unittest.TestCase):
         s=observe(api_for(assets=[{'id':5,'name':'file.tar','digest':'sha256:'+'f'*64}]),POL)
         self.assertIsNone(s.get('selected_asset'))
     def test_history_gap_preserves_known_change(self):
-        first=snapshot();first['release']['tag']='v1';first['assets']=[{'id':5,'name':'file.tar','digest':'sha256:'+'f'*64,'download_count':2}]
+        first=snapshot();first['release']['tag']='v1';first['assets']=[{'id':5,'name':'file.tar','size':4,'digest':'sha256:'+'f'*64,'download_count':2}]
         gap={**first,'release':None,'criteria':[criterion('Collection','UNKNOWN','quota')]}
         final=copy.deepcopy(first);final['assets'][0]['download_count']=5
         ev=changes([final,gap,first])
@@ -78,22 +78,22 @@ class FinalAudit(unittest.TestCase):
     def test_refresh_continues_after_malformed_repo(self):
         second=copy.deepcopy(POL);second['repo']='example/other'
         api=Mock();api.requests=8
-        api.one.side_effect=[[],{'id':200,'private':False,'full_name':second['repo']},{'sha':SHA},{'id':2,'draft':False,'prerelease':False,'tag_name':'v1','published_at':'2027-01-01T10:00:00Z'},{'object':{'type':'commit','sha':SHA}}]
-        api.pages.side_effect=[[{'id':5,'name':'file.tar','size':4,'digest':'sha256:'+'f'*64}], [RUN], [job('test'),job('build')]]
+        api.one.side_effect=[[],{'id':200,'private':False,'full_name':second['repo']},{'sha':SHA},{'id':2,'draft':False,'prerelease':False,'tag_name':'v1','published_at':'2027-01-01T10:00:00Z'},{'object':{'type':'commit','sha':SHA}},{'id':2,'draft':False,'prerelease':False,'tag_name':'v1','published_at':'2027-01-01T10:00:00Z'},{'object':{'type':'commit','sha':SHA}},{'id':5,'name':'file.tar','size':4,'digest':'sha256:'+'f'*64,'download_count':2}]
+        api.pages.side_effect=[[{'id':5,'name':'file.tar','size':4,'digest':'sha256:'+'f'*64}], [RUN], [job('test'),job('build')], [RUN]]
         with tempfile.TemporaryDirectory() as d:
             st=Store(Path(d)/'db')
             try:refresh([POL,second],st,api)
             except Exception as e:self.fail(f"One malformed response prevented refresh: {type(e).__name__}")
             self.assertEqual(st.report(POL['repo'])['state'],'UNKNOWN')
             s=st.latest(second['repo']);self.assertEqual(s['release']['tag'],'v1')
-            st.proof(second['repo'],{'identity':identity(s),'verified_at':s['observed_at'],'verifier':'synthetic oracle'})
+            st.proof(second['repo'],{'identity':identity(s),'verified_at':s['observed_at'],'verifier':'synthetic oracle','binding_version':2})
             self.assertEqual(st.report(second['repo'])['state'],'PASS')
     def test_incomplete_404_release_collection_is_unknown(self):
         api=Mock();api.one.side_effect=[{'id':100,'private':False,'full_name':POL['repo']},{'sha':SHA},ApiError(404,'not found')]
         api.pages.return_value=[{'id':2,'draft':True}]
         self.assertEqual(view(observe(api,POL))['state'],'UNKNOWN')
     def test_proof_identity_matrix(self):
-        s=snapshot();p={'identity':identity(s),'verified_at':s['observed_at'],'verifier':'synthetic oracle'}
+        s=snapshot();p={'identity':identity(s),'verified_at':s['observed_at'],'verifier':'synthetic oracle','binding_version':2}
         self.assertEqual(view(s,p)['state'],'PASS')
         for path in [('repo_id',),('policy_hash',),('release','id'),('release','tag'),('release','sha'),('selected_asset','id'),('selected_asset','name'),('selected_asset','size'),('selected_asset','digest')]:
             changed=copy.deepcopy(s);target=changed
@@ -102,7 +102,7 @@ class FinalAudit(unittest.TestCase):
             self.assertEqual(view(changed,p)['state'],'UNKNOWN',path)
     def test_freshness_boundary_oracle(self):
         t=datetime(2027,1,1,12,tzinfo=timezone.utc);s=snapshot();s['observed_at']=t.isoformat()
-        p={'identity':identity(s),'verified_at':(t-timedelta(days=6)).isoformat(),'verifier':'gh'}
+        p={'identity':identity(s),'verified_at':(t-timedelta(days=6)).isoformat(),'verifier':'gh','binding_version':2}
         for age in [-1,0,1,3599,3600,3601]:
             self.assertEqual(view(s,p,at=t+timedelta(seconds=age))['state'],'PASS' if 0<=age<=3600 else 'STALE')
 

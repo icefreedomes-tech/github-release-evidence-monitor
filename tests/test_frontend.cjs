@@ -42,3 +42,10 @@ test('late older poll must not overwrite newer report',async()=>{
   assert.equal(f.nodes.get('metrics').children[1].children[0].textContent,0);
   assert.equal(f.nodes.get('metrics').children[2].children[0].textContent,1);
 });
+test('history labels identify asset and repository changes without fabricated download deltas',async()=>{
+ const events=[{kind:'asset_added',asset:'new.zip'},{kind:'asset_removed',asset:'old.zip'},{kind:'asset_changed',asset:'changed.zip'},{kind:'repository_changed'}].map(e=>({...e,observed_at:'2027-01-01T10:00:00Z'}));
+ const f=fixture(async()=>({ok:true,json:async()=>[{repo:'example/project',state:'UNKNOWN',criteria:[],assets:[],changes:events}]}));f.run();await vm.runInContext('load()',f.ctx);
+ const flatten=x=>[x.textContent,...x.children.flatMap(flatten)];const labels=flatten(f.nodes.get('projects')).join(' ');
+ for(const label of ['Asset added: new.zip','Asset removed: old.zip','Asset identity changed: changed.zip','Repository identity changed'])assert.match(labels,new RegExp(label.replace('.', '\\.')));
+ assert.doesNotMatch(labels,/undefined downloads/);
+});

@@ -3,7 +3,7 @@ import json
 import sqlite3
 from contextlib import contextmanager, closing
 from pathlib import Path
-from .domain import view, identity
+from .domain import view, identity, asset_key
 
 class Store:
     def __init__(self,path):
@@ -56,15 +56,29 @@ def changes(newest_first):
     # The timestamp is when a change was observed, not when it occurred.
     complete=[s for s in newest_first if not any(c["name"]=="Collection" for c in s["criteria"])]
     for old,new in zip(complete[1:],complete[:-1]):
-        a,b=old.get("release"),new.get("release")
-        if (a or {}).get("id")!=(b or {}).get("id") or (a or {}).get("sha")!=(b or {}).get("sha"):
-            events.append({"observed_at":new["observed_at"],"previous_observed_at":old["observed_at"],"kind":"release_changed","from":(a or {}).get("tag"),"to":(b or {}).get("tag")})
+        event={"observed_at":new["observed_at"],"previous_observed_at":old["observed_at"]}
+        if old.get("repo_id")!=new.get("repo_id"):
+            if old.get("repo_id") is not None and new.get("repo_id") is not None:
+                events.append({**event,"kind":"repository_changed","from":old["repo_id"],"to":new["repo_id"]})
             continue
-        prior={x["id"]:x for x in old.get("assets",[]) if x.get("id")}
-        for asset in new.get("assets",[]):
-            previous=prior.get(asset.get("id"))
-            if not previous or not asset.get("digest") or previous.get("digest")!=asset.get("digest"):continue
+        a,b=old.get("release") or {},new.get("release") or {}
+        if tuple(a.get(k) for k in ("id","tag","sha"))!=tuple(b.get(k) for k in ("id","tag","sha")):
+            events.append({**event,"kind":"release_changed","from":a.get("tag"),"to":b.get("tag")})
+            continue
+        before={x["id"]:x for x in old.get("assets",[]) if x.get("id")}
+        after={x["id"]:x for x in new.get("assets",[]) if x.get("id")}
+        for aid in sorted(before.keys()-after.keys()):
+            events.append({**event,"kind":"asset_removed","asset":before[aid].get("name"),"asset_id":aid})
+        for aid in sorted(after.keys()-before.keys()):
+            events.append({**event,"kind":"asset_added","asset":after[aid].get("name"),"asset_id":aid})
+        for aid in sorted(before.keys() & after.keys()):
+            previous,asset=before[aid],after[aid]
+            old_key,new_key=asset_key(previous),asset_key(asset)
+            if old_key is None or new_key is None:continue
+            if old_key!=new_key:
+                events.append({**event,"kind":"asset_changed","asset":asset["name"],"asset_id":aid,"from":old_key,"to":new_key})
+                continue
             n,p=asset.get("download_count"),previous.get("download_count")
-            if type(n) is int and type(p) is int and n!=p:
-                events.append({"observed_at":new["observed_at"],"previous_observed_at":old["observed_at"],"kind":"download_delta" if n>p else "counter_decrease","asset":asset["name"],"delta":n-p})
+            if type(n) is int and type(p) is int and n>=0 and p>=0 and n!=p:
+                events.append({**event,"kind":"download_delta" if n>p else "counter_decrease","asset":asset["name"],"delta":n-p})
     return events

@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock
-from release_monitor.domain import evaluate_run, criterion, aggregate, identity, view, now
+from release_monitor.domain import evaluate_run, criterion, aggregate, identity, view, now, policy_hash
 from release_monitor.github import GitHub, ApiError, resolve_tag, observe
 from release_monitor.storage import Store, changes
 from release_monitor.verify import verify
@@ -25,7 +25,7 @@ RUN={"id":7,"head_sha":SHA,"head_branch":"main","path":".github/workflows/ci.yml
 def job(name):
     return {"id":1 if name=="test" else 2,"name":name,"run_id":7,"head_sha":SHA,"run_attempt":2,"status":"completed","conclusion":"success"}
 def snapshot():
-    return {"repo":"example/project","repo_id":100,"policy_hash":"x","observed_at":now(),"release":{"id":1,"tag":"v1","sha":SHA},"selected_asset":{"id":5,"digest":"sha256:"+"f"*64,"size":4},"criteria":[criterion("Release","PASS","published")],"assets":[]}
+    return {"repo":"example/project","repo_id":100,"policy_hash":"x","observed_at":now(),"release":{"id":1,"tag":"v1","sha":SHA},"selected_asset":{"id":5,"name":"file.tar","digest":"sha256:"+"f"*64,"size":4},"criteria":[criterion("Release","PASS","published")],"assets":[]}
 class DomainTests(unittest.TestCase):
     def state(self,runs,jobs,w=W):
         return evaluate_run(w,SHA,"v1",runs,lambda rid,attempt:jobs)["state"]
@@ -59,7 +59,7 @@ class DomainTests(unittest.TestCase):
             self.assertEqual(self.state([RUN],[t,job("build")],w),"PASS" if conclusion=="success" else "FAIL")
         self.assertEqual(self.state([RUN],[job("test"),job("build")],w),"UNKNOWN")
     def test_proof_identity_freshness(self):
-        s=snapshot();p={"identity":identity(s),"verified_at":now(),"verifier":"gh"}
+        s=snapshot();p={"identity":identity(s),"verified_at":now(),"verifier":"gh","binding_version":2}
         self.assertEqual(view(s,p)["state"],"PASS")
         for key in ("id","digest"):
             t=copy.deepcopy(s);t["selected_asset"][key]="changed"
@@ -91,7 +91,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(resolve_tag(a,"/repos/example/project","v1"),SHA)
     def test_not_published_vs_unavailable(self):
         for code,expected in [(404,"NOT_PUBLISHED"),(403,"UNKNOWN"),(429,"UNKNOWN"),(500,"UNKNOWN")]:
-            a=Mock();a.one.side_effect=[{"id":1,"private":False,"full_name":"example/project"},{"sha":SHA},ApiError(code,"error")]
+            a=Mock();a.one.side_effect=[{"id":1,"private":False,"full_name":"example/project"},{"sha":SHA},ApiError(code,"error"),ApiError(code,"error")]
             a.pages.return_value=[]
             self.assertEqual(view(observe(a,POL))["state"],expected)
     def test_private_repo_unsupported(self):
@@ -102,15 +102,15 @@ class PersistenceTests(unittest.TestCase):
     def test_persistence_history_policy(self):
         with tempfile.TemporaryDirectory() as d:
             st=Store(Path(d)/"db.sqlite");s=snapshot();st.save(s);st.save(s)
-            st.proof(s["repo"],{"identity":identity(s),"verified_at":now(),"verifier":"gh"})
+            st.proof(s["repo"],{"identity":identity(s),"verified_at":now(),"verifier":"gh","binding_version":2})
             self.assertEqual(st.report(s["repo"])["state"],"PASS")
             self.assertEqual(len(st.report(s["repo"])["history"]),2)
             self.assertEqual(reports([POL],st)[0]["state"],"STALE")
     def test_verifier_contract(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"artifact";p.write_bytes(b"data");s=snapshot()
-            s["selected_asset"]["digest"]="sha256:"+hashlib.sha256(b"data").hexdigest()
-            runner=Mock(side_effect=[Mock(returncode=0,stdout='[{"verificationResult":{"verified":true}}]'),Mock(stdout="gh version test")])
+            s["selected_asset"]["digest"]="sha256:"+hashlib.sha256(b"data").hexdigest();s["policy_hash"]=policy_hash(POL)
+            runner=Mock(side_effect=[Mock(returncode=0,stdout=json.dumps([{"verificationResult":{"signature":{"certificate":{"sourceRepositoryIdentifier":"100"}},"statement":{"predicateType":"https://slsa.dev/provenance/v1","subject":[{"digest":{"sha256":hashlib.sha256(b"data").hexdigest()}}]}}}])),Mock(stdout="gh version test")])
             proof=verify(s,POL,p,runner)
             self.assertEqual(proof["identity"],identity(s))
             args=runner.call_args_list[0].args[0]
@@ -120,14 +120,14 @@ class PersistenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):verify(s,POL,p,Mock())
     def test_verifier_rejection(self):
         with tempfile.TemporaryDirectory() as d:
-            f=Path(d)/"artifact";f.write_bytes(b"data");s=snapshot();s["selected_asset"]["digest"]="sha256:"+hashlib.sha256(b"data").hexdigest()
+            f=Path(d)/"artifact";f.write_bytes(b"data");s=snapshot();s["selected_asset"]["digest"]="sha256:"+hashlib.sha256(b"data").hexdigest();s["policy_hash"]=policy_hash(POL)
             for rc,out in [(1,""),(0,"[]"),(0,"[{}]")]:
                 with self.assertRaises(ValueError):verify(s,POL,f,Mock(return_value=Mock(returncode=rc,stdout=out)))
 
 
 class MonitorTests(unittest.TestCase):
     def test_change_dedup_and_download_delta(self):
-        old=snapshot();old["assets"]=[{"id":9,"name":"artifact","digest":"sha256:"+"a"*64,"download_count":2}]
+        old=snapshot();old["assets"]=[{"id":9,"name":"artifact","size":4,"digest":"sha256:"+"a"*64,"download_count":2}]
         same=copy.deepcopy(old)
         self.assertEqual(changes([same,old]),[])
         newer=copy.deepcopy(old);newer["assets"][0]["download_count"]=3
@@ -135,11 +135,11 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(changes([newer,same,old])),1)
         reset=copy.deepcopy(newer);reset["assets"][0]["download_count"]=0
         self.assertEqual(changes([reset,newer])[0]["kind"],"counter_decrease")
-        reset["assets"][0]["digest"]="different"
-        self.assertEqual(changes([reset,newer]),[])
+        reset["assets"][0]["digest"]="sha256:"+"b"*64
+        self.assertEqual([x["kind"] for x in changes([reset,newer])],["asset_changed"])
     def test_proof_expiry_and_release_replacement(self):
         s=snapshot();s["observed_at"]=now()
-        proof={"identity":identity(s),"verified_at":(datetime.now(timezone.utc)-timedelta(days=8)).isoformat(),"verifier":"gh"}
+        proof={"identity":identity(s),"verified_at":(datetime.now(timezone.utc)-timedelta(days=8)).isoformat(),"verifier":"gh","binding_version":2}
         self.assertEqual(view(s,proof)["state"],"STALE")
         proof["verified_at"]=now()
         new=copy.deepcopy(s);new["release"]["id"]=7

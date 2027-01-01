@@ -37,15 +37,17 @@ def validate_policy(p):
 def criterion(name, state, reason, **evidence):
     return {"name":name,"state":state,"reason":reason,**evidence}
 
-def evaluate_run(policy, sha, tag, runs, jobs_for):
-    name=policy["file"]
-    ref=policy["ref"].replace("{tag}", tag)
-    expected_path=".github/workflows/"+name
+def matching_run(policy,sha,tag,runs):
+    ref=policy["ref"].replace("{tag}",tag)
+    expected_path=".github/workflows/"+policy["file"]
     candidates=[r for r in runs if r.get("head_sha")==sha and r.get("event")==policy["event"]
                 and r.get("head_branch")==ref and r.get("path")==expected_path]
-    if not candidates:
-        return criterion(name,"UNKNOWN","No exact commit/ref/event workflow run")
-    run=max(candidates,key=lambda r:(r.get("created_at",""),r["id"]))
+    return max(candidates,key=lambda r:(r.get("created_at",""),r["id"])) if candidates else None
+
+def evaluate_run(policy, sha, tag, runs, jobs_for):
+    name=policy["file"]
+    run=matching_run(policy,sha,tag,runs)
+    if not run:return criterion(name,"UNKNOWN","No exact commit/ref/event workflow run")
     info={"run_id":run["id"],"attempt":run.get("run_attempt"),"url":run.get("html_url"),"commit":sha}
     if run.get("status")!="completed":
         return criterion(name,"UNKNOWN","Latest matching run is not complete",**info)
@@ -76,6 +78,15 @@ def evaluate_run(policy, sha, tag, runs, jobs_for):
                 return criterion(name,"FAIL","Required step did not succeed: "+step_name,**info)
     return criterion(name,"PASS","All configured jobs and required steps succeeded in this exact attempt",**info)
 
+def asset_key(asset):
+    """Identity for comparison, never infer equality from incomplete metadata."""
+    if (not isinstance(asset,dict) or type(asset.get("id")) is not int or asset["id"]<=0
+            or not isinstance(asset.get("name"),str) or not asset["name"]
+            or type(asset.get("size")) is not int or asset["size"]<0
+            or not isinstance(asset.get("digest"),str) or not DIGEST.fullmatch(asset["digest"])):
+        return None
+    return tuple(asset[k] for k in ("id","name","size","digest"))
+
 def identity(snapshot):
     rel=snapshot.get("release") or {}
     asset=snapshot.get("selected_asset") or {}
@@ -98,8 +109,10 @@ def view(snapshot, proof=None, max_age=3600, at=None, proof_max_age=7*86400):
                 age=((at or datetime.now(timezone.utc))-datetime.fromisoformat(proof["verified_at"])).total_seconds()
             except (TypeError,ValueError,KeyError):
                 age=-1
-            if 0<=age<=proof_max_age:
-                criteria.append(criterion("Artifact provenance","PASS","Actual bytes, expected SHA-256 and GitHub CLI source/ref/signer verification",verified_at=proof["verified_at"],verifier=proof["verifier"]))
+            if proof.get("binding_version")!=2:
+                criteria.append(criterion("Artifact provenance","STALE","Repeat verification to bind the returned certificate repository ID and artifact digest"))
+            elif 0<=age<=proof_max_age:
+                criteria.append(criterion("Artifact provenance","PASS","Actual bytes, expected SHA-256, GitHub CLI source/ref/signer, certificate repository ID and subject digest verified",verified_at=proof["verified_at"],verifier=proof["verifier"]))
             else:
                 criteria.append(criterion("Artifact provenance","STALE","Previous proof is no longer fresh"))
         else:

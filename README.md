@@ -26,7 +26,7 @@ Missing evidence is UNKNOWN, not a pass. A branch HEAD is separately displayed.
   defect-free. FAIL means a configured check did not succeed. UNKNOWN means
   evidence is missing or incomplete. STALE means refresh or verification is due.
 - Exact release tag, commit, asset ID, SHA-256, signer and policy bind a proof.
-  Metadata is not cryptographic verification. The local file is explicitly
+  The verified certificate repository ID and statement subject digest must also match. Older stored proof records need a fresh verification. Metadata is not cryptographic verification. The local file is explicitly
   selected by the operator; no automatic asset downloads or execution.
 - A fresh observation lasts one hour; a native artifact proof lasts seven days.
   A changed asset or policy does not inherit a pass.
@@ -40,6 +40,7 @@ Missing evidence is UNKNOWN, not a pass. A branch HEAD is separately displayed.
   user-supplied read-only token via RELEASE_MONITOR_GITHUB_TOKEN. Never enter
   it in the dashboard or commit it. The optional GitHub CLI uses its own
   authorized GitHub session for attestation verification.
+- Release identity, tag, configured asset and successful workflow attempts are rechecked during collection. This is bounded two-point consistency evidence, not an atomic GitHub snapshot. Changes or unavailable confirmation yield UNKNOWN.
 - Automatic refresh is local, 30 minutes or slower while the process runs.
   No notifications or background installation. Data stays in data/.
   Loopback-only UI, no remote access or GitHub writes. Download counts are
@@ -52,7 +53,7 @@ python -B -m unittest discover -s tests -v
 python -B tests/mutation_check.py
 ```
 
-JSON export includes evidence, reasons, observed changes and historical records. Changes compare consecutive complete observations, including across collection gaps; timestamps identify when changes were observed, not necessarily when they happened.
+JSON export includes evidence, reasons, observed changes and historical records. Changes compare consecutive complete observations, including across collection gaps; timestamps identify when changes were observed, not necessarily when they happened. Repository, release and asset identity changes are separate from download deltas; missing identity never implies a delta.
 
 ## Release verification
 
