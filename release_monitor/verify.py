@@ -5,9 +5,10 @@ import subprocess
 from pathlib import Path
 from datetime import datetime, timezone
 from .domain import identity, now, policy_hash, asset_key
+from .budget import reserve
 
 LIMIT=100*1024*1024
-def verify(snapshot,policy,file,runner=subprocess.run):
+def verify(snapshot,policy,file,runner=subprocess.run,*,store=None):
     asset=snapshot.get("selected_asset")
     rel=snapshot.get("release")
     if snapshot.get("repo")!=policy["repo"] or snapshot.get("policy_hash")!=policy_hash(policy):
@@ -24,6 +25,8 @@ def verify(snapshot,policy,file,runner=subprocess.run):
     repo=policy["repo"]
     args=["gh","attestation","verify",str(file),"--hostname","github.com","--repo",repo,"--source-digest",rel["sha"],
           "--source-ref","refs/tags/"+rel["tag"],"--signer-workflow",repo+"/.github/workflows/"+policy["signer"],"--format","json"]
+    if store is not None:
+        reserve(store, "verify")
     result=runner(args,capture_output=True,text=True,timeout=90,check=False)
     if result.returncode!=0:raise ValueError("GitHub CLI could not establish required provenance")
     verified=json.loads(result.stdout)

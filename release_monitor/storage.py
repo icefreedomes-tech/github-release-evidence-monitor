@@ -3,7 +3,34 @@ import json
 import sqlite3
 from contextlib import contextmanager, closing
 from pathlib import Path
-from .domain import view, identity, asset_key
+from .domain import view, asset_key
+
+# The collector writes ISO timestamps in UTC. Row IDs only break equal-time ties.
+RECENT = "SELECT payload FROM snapshots WHERE repo=? ORDER BY observed DESC, id DESC"
+WINDOW = 30
+
+
+def collected(snapshot):
+    return not any(c["name"] == "Collection" for c in snapshot["criteria"])
+
+
+def history_entry(snapshot):
+    release = snapshot.get("release") or {}
+    return dict(observed_at=snapshot["observed_at"], release=release.get("tag"),
+                release_id=release.get("id"), sha=release.get("sha"),
+                assets=snapshot.get("assets", []), collection_complete=collected(snapshot))
+
+
+def read_window(cursor):
+    rows = [json.loads(payload) for (payload,) in cursor.fetchmany(WINDOW)]
+    # One older complete observation anchors the oldest visible change.
+    baseline = None
+    for (payload,) in cursor:
+        candidate = json.loads(payload)
+        if collected(candidate):
+            baseline = candidate
+            break
+    return rows, baseline
 
 class Store:
     def __init__(self,path):
@@ -11,42 +38,54 @@ class Store:
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with self.db() as c:
             version=c.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0,1):raise ValueError("Unsupported database schema")
+            if version not in (0,1,2):raise ValueError("Unsupported database schema")
             c.execute("PRAGMA journal_mode=WAL")
+            if version == 2:
+                return
             c.execute("CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, observed TEXT NOT NULL, payload TEXT NOT NULL)")
-            c.execute("CREATE INDEX IF NOT EXISTS snapshots_repo ON snapshots(repo,id)")
             c.execute("CREATE TABLE IF NOT EXISTS proofs (repo TEXT PRIMARY KEY,payload TEXT NOT NULL)")
-            c.execute("PRAGMA user_version=1")
+            c.executescript(Path(__file__).with_name("upgrade.sql").read_text(encoding="utf-8"))
     @contextmanager
     def db(self):
         with closing(sqlite3.connect(self.path,timeout=10)) as connection:
+            connection.execute("PRAGMA foreign_keys=ON")
             with connection:
                 yield connection
+
+    def state(self, name):
+        with self.db() as c:
+            row = c.execute("SELECT value FROM monitor_state WHERE name=?", (name,)).fetchone()
+            return row[0] if row else 0
+
+    def pause_until(self, deadline):
+        with self.db() as c:
+            c.execute("""INSERT INTO monitor_state VALUES ('pause', ?)
+                         ON CONFLICT(name) DO UPDATE SET value=max(value,excluded.value)""",
+                      (deadline,))
+
     def save(self,s):
         with self.db() as c:
             c.execute("INSERT INTO snapshots(repo,observed,payload) VALUES(?,?,?)",(s["repo"],s["observed_at"],json.dumps(s)))
     def proof(self,repo,p):
         with self.db() as c:c.execute("INSERT OR REPLACE INTO proofs VALUES(?,?)",(repo,json.dumps(p)))
     def latest(self,repo):
-        with self.db() as c:r=c.execute("SELECT payload FROM snapshots WHERE repo=? ORDER BY id DESC LIMIT 1",(repo,)).fetchone()
+        with self.db() as c:r=c.execute(RECENT+" LIMIT 1",(repo,)).fetchone()
         return json.loads(r[0]) if r else None
     def report(self,repo):
         with self.db() as c:
             # Keep current snapshot, history and proof on one consistent read transaction.
             c.execute("BEGIN")
-            rows=c.execute("SELECT observed,payload FROM snapshots WHERE repo=? ORDER BY id DESC LIMIT 30",(repo,)).fetchall()
-            if not rows:return None
+            observations, baseline = read_window(c.execute(RECENT, (repo,)))
+            if not observations:return None
             p=c.execute("SELECT payload FROM proofs WHERE repo=?",(repo,)).fetchone()
-        observations=[json.loads(v) for _,v in rows]
         s=observations[0]
         result=view(s,json.loads(p[0]) if p else None)
-        def complete(x):
-            return bool(x.get("release")) and not any(c["name"]=="Collection" for c in x["criteria"])
-        previous=next((x for x in observations[1:] if complete(x)),None)
-        if not complete(s) and previous:
+        timeline = observations + ([baseline] if baseline else [])
+        previous=next((x for x in timeline[1:] if collected(x) and x.get("release")),None)
+        if (not collected(s) or not s.get("release")) and previous:
             result["last_release_observation"]={"observed_at":previous["observed_at"],"release":previous["release"],"assets":previous.get("assets",[])}
-        result["history"]=[{"observed_at":x["observed_at"],"release":(x.get("release") or {}).get("tag"),"assets":x.get("assets",[]),"collection_complete":not any(c["name"]=="Collection" for c in x["criteria"])} for x in observations]
-        result["changes"]=changes(observations)
+        result["history"] = [history_entry(x) for x in observations]
+        result["changes"]=changes(timeline)
         return result
 
 def changes(newest_first):
@@ -54,7 +93,7 @@ def changes(newest_first):
     events=[]
     # Compare consecutive complete observations even across temporary collection gaps.
     # The timestamp is when a change was observed, not when it occurred.
-    complete=[s for s in newest_first if not any(c["name"]=="Collection" for c in s["criteria"])]
+    complete=[s for s in newest_first if collected(s)]
     for old,new in zip(complete[1:],complete[:-1]):
         event={"observed_at":new["observed_at"],"previous_observed_at":old["observed_at"]}
         if old.get("repo_id")!=new.get("repo_id"):
@@ -63,7 +102,9 @@ def changes(newest_first):
             continue
         a,b=old.get("release") or {},new.get("release") or {}
         if tuple(a.get(k) for k in ("id","tag","sha"))!=tuple(b.get(k) for k in ("id","tag","sha")):
-            events.append({**event,"kind":"release_changed","from":a.get("tag"),"to":b.get("tag")})
+            events.append({**event,"kind":"release_changed","from":a.get("tag"),"to":b.get("tag"),
+                           "from_id":a.get("id"),"to_id":b.get("id"),
+                           "from_sha":a.get("sha"),"to_sha":b.get("sha")})
             continue
         before={x["id"]:x for x in old.get("assets",[]) if x.get("id")}
         after={x["id"]:x for x in new.get("assets",[]) if x.get("id")}

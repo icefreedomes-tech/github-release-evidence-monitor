@@ -3,12 +3,12 @@ from pathlib import Path
 import tempfile, shutil, subprocess, sys
 root=Path(__file__).resolve().parents[1]
 mutants={
-"ignore exact commit":('r.get("head_sha")==sha and ',''),
+"ignore exact commit":('"head_sha": sha, "event": policy["event"]','"event": policy["event"]'),
 "accept skipped required job":('j.get("conclusion")!="success"','j.get("conclusion") not in ("success","skipped")'),
 "accept missing required job":('criterion(name,"UNKNOWN","Missing or ambiguous required job: "','criterion(name,"PASS","Missing or ambiguous required job: "'),
 "ignore attempt identity":(' or j.get("run_attempt",run["run_attempt"])!=run["run_attempt"]',''),
 "ignore artifact digest":('asset.get("digest"),snapshot.get("policy_hash")','snapshot.get("policy_hash")'),
-"ignore required step conclusion":(' or steps[0].get("conclusion")!="success"',''),
+"ignore required step conclusion":('if steps[0].get("conclusion")!="success":','if False:'),
 "ignore stale observation":('if not 0<=age<=max_age:','if False:'),
 }
 additional={
@@ -31,7 +31,7 @@ additional={
 "omit subject digest comparison":("verify.py",'subject.get("digest",{}).get("sha256")==actual.split(":",1)[1]','True'),
 "omit current policy comparison":("verify.py",'snapshot.get("policy_hash")!=policy_hash(policy)','False'),
 "accept legacy proof binding":("domain.py",'if proof.get("binding_version")!=2:','if False:'),
-"accept pre-upgrade collection":("domain.py",'and not any(c["name"]=="Collection consistency" and c["state"]=="PASS" for c in criteria)):','and False):'),
+"accept pre-upgrade collection":("domain.py",'not any(c["name"]=="Collection consistency" and c["state"]=="PASS" for c in criteria)','False'),
 
 "ignore changed workflow attempt":("github.py",'if (not final or final.get("id")!=result["run_id"] or final.get("run_attempt")!=result["attempt"]\n                            or final.get("status")!="completed" or final.get("conclusion")!="success"):','if False:'),
 

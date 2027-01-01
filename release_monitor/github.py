@@ -1,11 +1,14 @@
 """Bounded public GitHub REST reads. No mutation, execution or crawling."""
 import json
+import math
+from http.client import HTTPException
 import os
 import time
 import urllib.request
 import urllib.error
 from urllib.parse import quote, urlsplit, parse_qs
-from .domain import SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run
+from .budget import LIMITS, BudgetLimit, reserve
+from .domain import COLLECTION_VERSION, SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run
 
 BASE="https://api.github.com"
 class ApiError(Exception):
@@ -38,18 +41,25 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 class GitHub:
-    def __init__(self, budget=40):
-        self.budget=budget
+    def __init__(self, budget=None):
+        self.budget=LIMITS["requests_per_refresh"] if budget is None else budget
         self.requests=0
         self.defer_until=0
         self.opener=urllib.request.build_opener(NoRedirect())
-    def begin_refresh(self):
+        self.store = None
+        self.next_start = None
+    def begin_refresh(self, store=None):
         self.requests=0
+        self.store = store
+        if store is not None:
+            self.defer_until = max(self.defer_until, store.state("pause"))
     def _quota(self,rate,limited=False):
         if not limited and rate.get("remaining")!=0:return
         t=time.time()
         delay=max(rate.get("retry_after",0),rate.get("reset",0)-t,60)
         self.defer_until=max(self.defer_until,t+delay)
+        if self.store is not None:
+            self.store.pause_until(math.ceil(self.defer_until))
     def get(self,path):
         if not path.startswith("/") or path.startswith("//") or self.requests>=self.budget:
             raise ApiError(0,"Request budget or path rejected")
@@ -59,6 +69,11 @@ class GitHub:
                  "X-GitHub-Api-Version":"2022-11-28"}
         token=os.environ.get("RELEASE_MONITOR_GITHUB_TOKEN")
         if token: headers["Authorization"]="Bearer "+token
+        if self.store is not None:
+            try:
+                reserve(self.store, "rest", self.next_start if not self.requests else None)
+            except BudgetLimit as exc:
+                raise ApiError(0, str(exc), {"kind":"rate_limited","retry_at":exc.retry_at}) from None
         self.requests+=1
         try:
             with self.opener.open(urllib.request.Request(BASE+path,headers=headers),timeout=15) as result:
@@ -74,7 +89,7 @@ class GitHub:
             if kind=="rate_limited":details["retry_at"]=int(self.defer_until)
             e.close()
             raise ApiError(e.code,f"GitHub HTTP {e.code}: {kind.replace('_',' ')}",details) from None
-        except (urllib.error.URLError,TimeoutError,ValueError) as e:
+        except (OSError, HTTPException, ValueError):
             raise ApiError(0,"GitHub request or response unavailable") from None
     def one(self,path):
         return self.get(path)[0]
@@ -149,9 +164,20 @@ def confirm_release(api,base,r,sha,selected):
         return fresh.get("download_count")
     return None
 
+def workflow_runs(api, endpoint, repo_id):
+    rows = api.pages(endpoint, "workflow_runs")
+    for row in rows:
+        if "repository" in row:
+            actual = row["repository"].get("id")
+            if type(actual) is not int or actual != repo_id:
+                raise ApiError(0, "Workflow repository identity mismatch")
+    return rows
+
+
 def observe(api,p):
     base="/repos/"+p["repo"]
     s={"repo":p["repo"],"policy_hash":policy_hash(p),"observed_at":now(),"release":None,"criteria":[],"assets":[]}
+    s["collection_version"] = COLLECTION_VERSION
     c=s["criteria"]
     try:
         repo=api.one(base)
@@ -191,10 +217,10 @@ def observe(api,p):
         for w in p["workflows"]:
             try:
                 endpoint=base+"/actions/workflows/"+q(w["file"])+"/runs?head_sha="+sha
-                runs=api.pages(endpoint,"workflow_runs")
+                runs=workflow_runs(api,endpoint,s["repo_id"])
                 result=evaluate_run(w,sha,tag,runs,lambda rid,attempt:api.pages(base+f"/actions/runs/{rid}/attempts/{attempt}/jobs","jobs"))
                 if result["state"]=="PASS":
-                    final=matching_run(w,sha,tag,api.pages(endpoint,"workflow_runs"))
+                    final=matching_run(w,sha,tag,workflow_runs(api,endpoint,s["repo_id"]))
                     if (not final or final.get("id")!=result["run_id"] or final.get("run_attempt")!=result["attempt"]
                             or final.get("status")!="completed" or final.get("conclusion")!="success"):
                         result=criterion(w["file"],"UNKNOWN","Latest matching workflow attempt changed during collection")
@@ -212,18 +238,21 @@ def observe(api,p):
             s["selected_asset"]=matches[0]
             c.append(criterion("Asset metadata","PASS","Published asset ID and SHA-256 present (not cryptographic proof)"))
         selected=s.get("selected_asset")
-        try:
-            count=confirm_release(api,base,r,sha,selected)
-        except (ApiError,AttributeError,KeyError,TypeError,ValueError):
-            # Never present a partially collected prior identity as a new release.
-            s.pop("selected_asset",None);s["release"]=None;s["assets"]=[];c.clear()
-            raise
+        count=confirm_release(api,base,r,sha,selected)
         if selected:
             selected["download_count"]=count if type(count) is int and count>=0 else None
-        c.append(criterion("Collection consistency","PASS","Release, tag and configured asset rechecked after collection"))
+        if p.get("asset") and not selected:
+            c.append(criterion("Collection consistency","UNKNOWN","Release and tag rechecked. Required asset unavailable for confirmation"))
+        else:
+            checked = "Release, tag and configured asset" if selected else "Release and tag"
+            c.append(criterion("Collection consistency","PASS",checked+" rechecked after collection"))
     except ApiError as e:
         c.append(criterion("Collection","UNKNOWN",str(e),diagnostic=e.details))
     except (AttributeError,KeyError,TypeError,ValueError):
         c.append(criterion("Collection","UNKNOWN","GitHub evidence incomplete or unavailable"))
+    if c[-1]["name"] == "Collection":
+        # A partial identity must never be shown as the current release.
+        s.pop("selected_asset", None)
+        s.update(release=None, assets=[], criteria=[c[-1]])
     s["observed_at"]=now()
     return s

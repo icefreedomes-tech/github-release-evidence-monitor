@@ -1,0 +1,6 @@
+{
+  "requests_per_refresh": 40,
+  "rest_per_hour": 580,
+  "verify_per_hour": 20,
+  "warning_percent": 80
+}

@@ -32,6 +32,21 @@ function fixture(fetch){
   return {nodes,ctx,run:()=>vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8'),ctx)};
 }
 const result=(state)=>({ok:true,json:async()=>[{repo:'example/project',state,criteria:[],assets:[]}]});
+test('missing release metadata uses plain text placeholders',async()=>{
+ const f=fixture(async()=>result('UNKNOWN'));
+ f.run();await vm.runInContext('load()',f.ctx);
+ const flatten=x=>[x.textContent,...x.children.flatMap(flatten)];
+ const text=flatten(f.nodes.get('projects')).join(' ');
+ assert.doesNotMatch(text,/[\u2013\u2014]/);
+});
+test('a moved tag identifies both commits and release IDs',async()=>{
+ const change={kind:'release_changed',from:'v2',to:'v2',from_sha:'aaaaaaaa',to_sha:'bbbbbbbb',from_id:41,to_id:42};
+ const f=fixture(async()=>({ok:true,json:async()=>[{repo:'example/project',state:'UNKNOWN',changes:[change]}]}));
+ f.run();await vm.runInContext('load()',f.ctx);
+ const flatten=x=>[x.textContent,...x.children.flatMap(flatten)];
+ const text=flatten(f.nodes.get('projects')).join(' ');
+ for(const field of ['aaaaaaaa','bbbbbbbb','41','42'])assert.ok(text.includes(field),text);
+});
 test('late older poll must not overwrite newer report',async()=>{
   let finishOld;
   const old=new Promise(resolve=>{finishOld=resolve});let calls=0;

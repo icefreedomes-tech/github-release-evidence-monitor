@@ -7,7 +7,8 @@ artifact metadata, cryptographic provenance, and observation history.
 
 ## Quick start
 
-Requires Python 3.11+; optional GitHub CLI for native attestation verification.
+Requires Python 3.11+. Native attestation verification needs GitHub CLI
+with structured verification output (tested with gh 2.97.0).
 No third-party Python runtime dependencies. No required hosting or API key.
 
 ```sh
@@ -18,7 +19,12 @@ python -m release_monitor serve --interval 1800
 Open http://127.0.0.1:8765. Stop an interactive process with Ctrl+C.
 Use watchlist.json to configure explicit workflow gates, required jobs/steps,
 expected release asset and signer. The example uses two public MCP projects.
-Missing evidence is UNKNOWN, not a pass. A branch HEAD is separately displayed.
+Missing evidence is UNKNOWN. A branch HEAD is separately displayed.
+The server reads the watchlist for each report, export and refresh. Each collection
+uses one policy revision. An edited policy requires a new observation. An unreadable
+watchlist makes current evidence unavailable until the file is corrected.
+Manual dashboard refreshes are at least 60 seconds apart. The PowerShell launcher
+serves stored data immediately and waits 30 minutes for the first scheduled refresh.
 
 ## Evidence and limits
 
@@ -27,38 +33,73 @@ Missing evidence is UNKNOWN, not a pass. A branch HEAD is separately displayed.
   evidence is missing or incomplete. STALE means refresh or verification is due.
 - Exact release tag, commit, asset ID, SHA-256, signer and policy bind a proof.
   The verified certificate repository ID and statement subject digest must also match. Older stored proof records need a fresh verification. Metadata is not cryptographic verification. The local file is explicitly
-  selected by the operator; no automatic asset downloads or execution.
+  selected by the operator and limited to 100 MiB. No automatic asset downloads or execution.
 - A fresh observation lasts one hour; a native artifact proof lasts seven days.
   A changed asset or policy does not inherit a pass.
-- A 403 without quota evidence is not automatically a rate-limit error. Numeric
-  quota headers are tracked and an in-process quota pause respects reset and
-  retry timing. Last-known release records are visibly historical, never a
-  current pass. A restart resets the in-process quota pause.
-- Public GitHub only: up to ten configured repositories, 40 requests/refresh,
-  eight pages/collection. A larger watchlist can require a smaller set or
-  longer interval. GitHub anonymous API quotas apply; if needed set only a
+- A 403 alone does not establish a quota error. Numeric reset and retry values
+  determine a pause shared across restarts and processes using the same database.
+  Last-known releases are historical. An interrupted read leaves evidence incomplete.
+- Public GitHub only. Up to ten distinct repositories, 40 requests per refresh,
+  eight pages per collection. A longer interval does not increase a single pass.
+  The first repository rotates when the first request is reserved. A pass that
+  runs out of budget can leave projects UNKNOWN. GitHub quotas also apply.
+  If needed set only a
   user-supplied read-only token via RELEASE_MONITOR_GITHUB_TOKEN. Never enter
   it in the dashboard or commit it. The optional GitHub CLI uses its own
   authorized GitHub session for attestation verification.
-- Release identity, tag, configured asset and successful workflow attempts are rechecked during collection. This is bounded two-point consistency evidence, not an atomic GitHub snapshot. Changes or unavailable confirmation yield UNKNOWN; observations made before consistency rechecks require a fresh collection.
+- Release identity, tag, selected asset and successful workflow attempts are
+  rechecked during collection. Two reads cannot guarantee an atomic snapshot.
+  Missing confirmation, ambiguous run ordering or conflicting source identities
+  prevent a pass. Incomplete jobs and steps are UNKNOWN. Completed unsuccessful
+  gates are FAIL. A stale observation overrides the displayed overall status.
 - Automatic refresh is local, 30 minutes or slower while the process runs.
-  No notifications or background installation. Data stays in data/.
+  No background installation. Data stays in data/ by default.
   Loopback-only UI, no remote access or GitHub writes. Download counts are
   release asset counts, not unique installations.
+
+## Local budgets and upgrades
+
+Edit `release_monitor/limits.json` and restart the process to change the limits.
+The default UTC hour allows 580 REST attempts and 20 native verification invocations,
+roughly ten times the two-project pilot load. The latter counts each verifier launch.
+The monitor cannot count HTTP calls made inside gh. A reservation commits before the
+attempt, including a failed one. The console warns once at 80 percent per budget
+per hour. The process does not retry an exhausted budget. The project database
+is the shared ledger. Separate databases do not coordinate.
+
+Stop other versions and back up the local database before upgrading. The first
+open of a version 1 database adds a state table and an observation index without
+rewriting evidence. Older positive observations require refresh under the
+current collector. A valid matching version 2 artifact proof can still be reused.
+Report and verification select the newest UTC observation, with insertion order
+breaking exact ties. The offline rollback SQL in `release_monitor/downgrade.sql`
+retains the ledger. An older client does not enforce it.
+
+## Inspect and test
+
+Read the report for the evidence state. A completed refresh can record UNKNOWN.
+Node is needed only for frontend tests (tested on Node 24).
 
 ```sh
 python -m release_monitor report
 python -m release_monitor verify icefreedomes-tech/whoop-mcp PATH_TO_EXISTING_ARCHIVE
 python -B -m unittest discover -s tests -v
 python -B tests/mutation_check.py
+node --test tests/test_frontend.cjs
 ```
 
-JSON export includes evidence, reasons, observed changes and historical records. Changes compare consecutive complete observations, including across collection gaps; timestamps identify when changes were observed, not necessarily when they happened. Repository, release and asset identity changes are separate from download deltas; missing identity never implies a delta.
+JSON export includes evidence, reasons, observed changes and the most recent
+30 observations. One older complete observation anchors comparisons across gaps.
+Timestamps identify observation time. Release changes include both IDs and commits.
+Repository, release and asset identity changes are separate from download deltas.
+Missing identity never implies a delta.
 
 ## Release verification
 
 The source archive is built from an explicit allowlist, without private data,
-research snapshots, caches, virtual environments or tokens.
+research snapshots, caches, virtual environments or tokens. The builder checks
+a temporary ZIP before replacing the requested output. A failed build leaves
+an earlier successful archive intact.
 
 ```sh
 python scripts/package_release.py dist/release-monitor.zip

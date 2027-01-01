@@ -5,21 +5,26 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import threading
 import time
-from .domain import validate_policy, policy_hash, criterion, now
+from .domain import validate_policy, policy_hash, criterion
 from .github import GitHub,observe
 from .storage import Store
 from .verify import verify
+from .budget import BudgetLimit
 
 ROOT=Path(__file__).resolve().parent.parent
 def policies(path):
     data=json.loads(Path(path).read_text(encoding="utf-8-sig"))
     result=[validate_policy(p) for p in data]
-    if not result or len(result)>10 or len({p["repo"] for p in result})!=len(result):raise ValueError("Watchlist must have 1–10 unique repositories")
+    if not result or len(result)>10 or len({p["repo"].lower() for p in result})!=len(result):
+        raise ValueError("Watchlist must have 1 to 10 unique repositories")
     return result
 def refresh(ps,store,api=None):
-    if api is None:api=GitHub(budget=40)
-    api.begin_refresh()
-    for p in ps:store.save(observe(api,p))
+    if api is None:api=GitHub()
+    api.begin_refresh(store)
+    start = store.state("next_start") % len(ps) if len(ps) > 1 else 0
+    api.next_start = (start + 1) % len(ps) if len(ps) > 1 else None
+    for p in ps[start:] + ps[:start]:
+        store.save(observe(api,p))
     return api.requests
 def reports(ps,store):
     out=[]
@@ -32,13 +37,22 @@ def reports(ps,store):
         out.append(r)
     return out
 
+class PolicyUnavailable(Exception):
+    pass
+
+
 def make_server(ps,store,port,interval=0):
+    def current():
+        try:
+            return ps() if callable(ps) else ps
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise PolicyUnavailable from exc
     lock=threading.Lock()
     last_refresh=[-1e9]
-    api=GitHub(budget=40)
+    api=GitHub()
     def run_refresh():
         last_refresh[0]=time.monotonic()
-        return refresh(ps,store,api)
+        return refresh(current(),store,api)
     def timed():
         while True:
             time.sleep(interval)
@@ -47,6 +61,11 @@ def make_server(ps,store,port,interval=0):
             except Exception:print("Scheduled refresh failed",flush=True)
             finally:lock.release()
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except PolicyUnavailable:
+                self.json({"error": "Watchlist unavailable or invalid"}, 503)
         def allowed_host(self):return self.headers.get("Host") in (f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}")
         def send_bytes(self,data,kind,code=200,download=False):
             self.send_response(code)
@@ -66,9 +85,9 @@ def make_server(ps,store,port,interval=0):
                 f=static[self.path]
                 kind={"html":"text/html","js":"text/javascript","css":"text/css"}[f.split(".")[-1]]
                 return self.send_bytes((ROOT/"web"/f).read_bytes(),kind+"; charset=utf-8")
-            if self.path=="/api/report":return self.json(reports(ps,store))
+            if self.path=="/api/report":return self.json(reports(current(),store))
             if self.path=="/api/export":
-                return self.send_bytes(json.dumps(reports(ps,store),indent=2).encode("utf-8"),"application/json; charset=utf-8",download=True)
+                return self.send_bytes(json.dumps(reports(current(),store),indent=2).encode("utf-8"),"application/json; charset=utf-8",download=True)
             return self.json({"error":"Not found"},404)
         def do_POST(self):
             origin=self.headers.get("Origin")
@@ -79,7 +98,7 @@ def make_server(ps,store,port,interval=0):
             try:
                 if time.monotonic()-last_refresh[0]<60:
                     return self.json({"error":"Wait at least 60 seconds between refreshes"},429)
-                return self.json({"requests":run_refresh(),"report":reports(ps,store)})
+                return self.json({"requests":run_refresh(),"report":reports(current(),store)})
             finally:lock.release()
     if interval and interval<1800:raise ValueError("Minimum automatic refresh interval is 1800 seconds")
     srv=ThreadingHTTPServer(("127.0.0.1",port),Handler)
@@ -101,11 +120,14 @@ def main():
     a=parser.parse_args();ps=policies(a.config);store=Store(a.db)
     if a.action=="refresh":print(f"GitHub requests: {refresh(ps,store)}")
     elif a.action=="report":print(json.dumps(reports(ps,store),indent=2))
-    elif a.action=="serve":server(ps,store,a.port,a.interval)
+    elif a.action=="serve":server(lambda: policies(a.config),store,a.port,a.interval)
     elif a.action=="verify":
         p=next(p for p in ps if p["repo"]==a.repo)
         s=store.latest(a.repo)
         if not s or s["policy_hash"]!=policy_hash(p):raise SystemExit("Refresh first")
-        store.proof(a.repo,verify(s,p,a.file))
+        try:
+            store.proof(a.repo,verify(s,p,a.file,store=store))
+        except BudgetLimit as exc:
+            raise SystemExit(str(exc)) from None
         print("Verified actual artifact provenance under configured policy")
 if __name__=="__main__":main()

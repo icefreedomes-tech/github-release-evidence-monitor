@@ -5,6 +5,7 @@ import json
 import re
 
 SHA = re.compile(r"[0-9a-f]{40}")
+COLLECTION_VERSION = 2
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 def now():
@@ -37,12 +38,31 @@ def validate_policy(p):
 def criterion(name, state, reason, **evidence):
     return {"name":name,"state":state,"reason":reason,**evidence}
 
+def run_order(run):
+    created = datetime.fromisoformat(run["created_at"])
+    if created.tzinfo is None:
+        raise ValueError("Missing timezone")
+    return created, run["id"]
+
+
 def matching_run(policy,sha,tag,runs):
     ref=policy["ref"].replace("{tag}",tag)
     expected_path=".github/workflows/"+policy["file"]
-    candidates=[r for r in runs if r.get("head_sha")==sha and r.get("event")==policy["event"]
-                and r.get("head_branch")==ref and r.get("path")==expected_path]
-    return max(candidates,key=lambda r:(r.get("created_at",""),r["id"])) if candidates else None
+    required = {"head_sha": sha, "event": policy["event"], "head_branch": ref, "path": expected_path}
+    candidates = []
+    for row in runs:
+        # A known different scope is irrelevant. An unidentified possible match is not.
+        if any(isinstance(row.get(k), str) and row[k] and row[k] != v for k, v in required.items()):
+            continue
+        if any(row.get(k) != v for k, v in required.items()):
+            return None
+        if any(type(row.get(k)) is not int or row[k] < 1 for k in ("id", "run_attempt")):
+            return None
+        candidates.append(row)
+    try:
+        return max(candidates, key=run_order, default=None)
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
 
 def evaluate_run(policy, sha, tag, runs, jobs_for):
     name=policy["file"]
@@ -53,8 +73,6 @@ def evaluate_run(policy, sha, tag, runs, jobs_for):
         return criterion(name,"UNKNOWN","Latest matching run is not complete",**info)
     if run.get("conclusion")!="success":
         return criterion(name,"FAIL","Latest exact run did not succeed",**info)
-    if not isinstance(run.get("run_attempt"),int) or run["run_attempt"]<1:
-        return criterion(name,"UNKNOWN","Missing attempt identity",**info)
     jobs=jobs_for(run["id"],run["run_attempt"])
     by_name={}
     for j in jobs:
@@ -66,15 +84,22 @@ def evaluate_run(policy, sha, tag, runs, jobs_for):
         if len(matches)!=1:
             return criterion(name,"UNKNOWN","Missing or ambiguous required job: "+required,**info)
         j=matches[0]
-        if j.get("run_id")!=run["id"] or j.get("head_sha")!=sha or j.get("run_attempt",run["run_attempt"])!=run["run_attempt"]:
+        # The attempt-specific endpoint binds jobs with no repeated attempt field.
+        if (type(j.get("run_id")) is not int or type(j.get("run_attempt", run["run_attempt"])) is not int
+                or j.get("run_id")!=run["id"] or j.get("head_sha")!=sha
+                or j.get("run_attempt",run["run_attempt"])!=run["run_attempt"]):
             return criterion(name,"UNKNOWN","Job belongs to a different run, commit or attempt",**info)
-        if j.get("status")!="completed" or j.get("conclusion")!="success":
+        if j.get("status")!="completed":
+            return criterion(name,"UNKNOWN","Required job is incomplete: "+required,**info)
+        if j.get("conclusion")!="success":
             return criterion(name,"FAIL","Required job did not succeed: "+required,**info)
         for step_name in policy.get("required_steps",{}).get(required,[]):
             steps=[st for st in j.get("steps",[]) if st.get("name")==step_name]
             if len(steps)!=1:
                 return criterion(name,"UNKNOWN","Missing or ambiguous required step: "+step_name,**info)
-            if steps[0].get("status")!="completed" or steps[0].get("conclusion")!="success":
+            if steps[0].get("status")!="completed":
+                return criterion(name,"UNKNOWN","Required step is incomplete: "+step_name,**info)
+            if steps[0].get("conclusion")!="success":
                 return criterion(name,"FAIL","Required step did not succeed: "+step_name,**info)
     return criterion(name,"PASS","All configured jobs and required steps succeeded in this exact attempt",**info)
 
@@ -122,7 +147,8 @@ def view(snapshot, proof=None, max_age=3600, at=None, proof_max_age=7*86400):
     except (ValueError,TypeError,KeyError):
         age=-1
     if (s.get("release") and aggregate(criteria)=="PASS"
-            and not any(c["name"]=="Collection consistency" and c["state"]=="PASS" for c in criteria)):
+            and (s.get("collection_version") != COLLECTION_VERSION
+                 or not any(c["name"]=="Collection consistency" and c["state"]=="PASS" for c in criteria))):
         criteria.append(criterion("Collection consistency","STALE","Refresh observations under current consistency rules"))
     s["state"]=aggregate(criteria)
     if not 0<=age<=max_age:
