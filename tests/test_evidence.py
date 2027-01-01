@@ -25,7 +25,7 @@ RUN={"id":7,"head_sha":SHA,"head_branch":"main","path":".github/workflows/ci.yml
 def job(name):
     return {"id":1 if name=="test" else 2,"name":name,"run_id":7,"head_sha":SHA,"run_attempt":2,"status":"completed","conclusion":"success"}
 def snapshot():
-    return {"repo":"example/project","repo_id":100,"policy_hash":"x","observed_at":now(),"release":{"id":1,"tag":"v1","sha":SHA},"selected_asset":{"id":5,"name":"file.tar","digest":"sha256:"+"f"*64,"size":4},"criteria":[criterion("Release","PASS","published")],"assets":[]}
+    return {"repo":"example/project","repo_id":100,"policy_hash":"x","observed_at":now(),"release":{"id":1,"tag":"v1","sha":SHA},"selected_asset":{"id":5,"name":"file.tar","digest":"sha256:"+"f"*64,"size":4},"criteria":[criterion("Release","PASS","published"),criterion("Collection consistency","PASS","synthetic recheck")],"assets":[]}
 class DomainTests(unittest.TestCase):
     def state(self,runs,jobs,w=W):
         return evaluate_run(w,SHA,"v1",runs,lambda rid,attempt:jobs)["state"]

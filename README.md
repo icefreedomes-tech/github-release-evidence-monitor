@@ -40,7 +40,7 @@ Missing evidence is UNKNOWN, not a pass. A branch HEAD is separately displayed.
   user-supplied read-only token via RELEASE_MONITOR_GITHUB_TOKEN. Never enter
   it in the dashboard or commit it. The optional GitHub CLI uses its own
   authorized GitHub session for attestation verification.
-- Release identity, tag, configured asset and successful workflow attempts are rechecked during collection. This is bounded two-point consistency evidence, not an atomic GitHub snapshot. Changes or unavailable confirmation yield UNKNOWN.
+- Release identity, tag, configured asset and successful workflow attempts are rechecked during collection. This is bounded two-point consistency evidence, not an atomic GitHub snapshot. Changes or unavailable confirmation yield UNKNOWN; observations made before consistency rechecks require a fresh collection.
 - Automatic refresh is local, 30 minutes or slower while the process runs.
   No notifications or background installation. Data stays in data/.
   Loopback-only UI, no remote access or GitHub writes. Download counts are

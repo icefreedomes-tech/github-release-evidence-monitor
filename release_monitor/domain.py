@@ -121,6 +121,9 @@ def view(snapshot, proof=None, max_age=3600, at=None, proof_max_age=7*86400):
         age=((at or datetime.now(timezone.utc))-datetime.fromisoformat(s["observed_at"])).total_seconds()
     except (ValueError,TypeError,KeyError):
         age=-1
+    if (s.get("release") and aggregate(criteria)=="PASS"
+            and not any(c["name"]=="Collection consistency" and c["state"]=="PASS" for c in criteria)):
+        criteria.append(criterion("Collection consistency","STALE","Refresh observations under current consistency rules"))
     s["state"]=aggregate(criteria)
     if not 0<=age<=max_age:
         s["state"]="STALE"

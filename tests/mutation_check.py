@@ -31,6 +31,8 @@ additional={
 "omit subject digest comparison":("verify.py",'subject.get("digest",{}).get("sha256")==actual.split(":",1)[1]','True'),
 "omit current policy comparison":("verify.py",'snapshot.get("policy_hash")!=policy_hash(policy)','False'),
 "accept legacy proof binding":("domain.py",'if proof.get("binding_version")!=2:','if False:'),
+"accept pre-upgrade collection":("domain.py",'and not any(c["name"]=="Collection consistency" and c["state"]=="PASS" for c in criteria)):','and False):'),
+
 "ignore changed workflow attempt":("github.py",'if (not final or final.get("id")!=result["run_id"] or final.get("run_attempt")!=result["attempt"]\n                            or final.get("status")!="completed" or final.get("conclusion")!="success"):','if False:'),
 
 

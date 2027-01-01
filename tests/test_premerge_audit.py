@@ -91,6 +91,10 @@ class PremergeTests(unittest.TestCase):
     def test_history_missing_identity_must_not_infer_counter_change(self):
         s=history_record();t=next_record(s);t['assets'][0]['size']=None;t['assets'][0]['download_count']=3
         self.assertEqual(changes([t,s]),[])
+    def test_pre_upgrade_observation_requires_recollection(self):
+        s=known_snapshot();s.pop('collection_version',None);s['criteria']=[c for c in s['criteria'] if c['name']!='Collection consistency']
+        fresh_proof={'identity':identity(s),'verified_at':s['observed_at'],'verifier':'synthetic oracle','binding_version':2}
+        self.assertEqual(view(s,fresh_proof)['state'],'STALE')
     def test_pagination_matrix(self):
         entries=[{'id':i} for i in range(1,7)]
         for cut1,cut2 in itertools.combinations(range(1,6),2):
