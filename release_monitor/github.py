@@ -85,21 +85,27 @@ class GitHub:
         page=1
         while page<=8:
             body,link=self.get(path+("&" if "?" in path else "?")+f"per_page=100&page={page}")
+            if key and (not isinstance(body,dict) or key not in body):
+                raise ApiError(0,"Invalid page envelope")
             items=body[key] if key else body
-            if not isinstance(items,list):raise ApiError(0,"Invalid page")
+            if not isinstance(items,list) or any(not isinstance(i,dict) for i in items):
+                raise ApiError(0,"Invalid page items")
             if key:
                 count=body.get("total_count")
-                if not isinstance(count,int) or (total is not None and count!=total):raise ApiError(0,"Collection count changed")
+                if type(count) is not int or count<0 or (total is not None and count!=total):raise ApiError(0,"Collection count changed")
                 total=count
             data.extend(items)
             nxt=[v for v in link.split(",") if 'rel="next"' in v]
             if not nxt:
                 if total is not None and len(data)!=total:raise ApiError(0,"Incomplete collection")
                 ids=[i.get("id") for i in data]
-                if None in ids or len(ids)!=len(set(ids)):raise ApiError(0,"Missing or duplicate page identity")
+                if any(type(i) is not int or i<0 for i in ids) or len(ids)!=len(set(ids)):raise ApiError(0,"Missing or duplicate page identity")
                 return data
             # Reconstruct the next request ourselves; never follow arbitrary links.
-            u=urlsplit(nxt[0].split("<",1)[1].split(">",1)[0])
+            try:
+                u=urlsplit(nxt[0].split("<",1)[1].split(">",1)[0])
+            except (IndexError,ValueError):
+                raise ApiError(0,"Malformed pagination link") from None
             if u.scheme!="https" or u.netloc!="api.github.com" or u.path!=root or parse_qs(u.query).get("page")!=[str(page+1)]:
                 raise ApiError(0,"Unexpected pagination link")
             page+=1
@@ -124,20 +130,30 @@ def observe(api,p):
     c=s["criteria"]
     try:
         repo=api.one(base)
-        if repo.get("private") or repo.get("full_name","").lower()!=p["repo"].lower():
+        if (not isinstance(repo,dict) or repo.get("private") is not False
+                or not isinstance(repo.get("full_name"),str)
+                or repo["full_name"].lower()!=p["repo"].lower()
+                or type(repo.get("id")) is not int or repo["id"]<=0):
             raise ApiError(0,"MVP supports exact public repositories only")
         s["repo_id"]=repo["id"]
-        try:s["branch_head"]=api.one(base+"/commits/"+q(p["branch"]))["sha"]
-        except ApiError:s["branch_head"]=None
+        try:
+            branch=api.one(base+"/commits/"+q(p["branch"]))["sha"]
+            s["branch_head"]=branch if isinstance(branch,str) and SHA.fullmatch(branch) else None
+        except (ApiError,KeyError,TypeError):s["branch_head"]=None
         try:r=api.one(base+"/releases/latest")
         except ApiError as e:
             if e.status!=404:raise
             releases=api.pages(base+"/releases")
-            if any(not x.get("draft") and not x.get("prerelease") for x in releases):
+            if any(type(x.get("draft")) is not bool or type(x.get("prerelease")) is not bool for x in releases):
+                raise ApiError(0,"Release collection missing status flags")
+            if any(not x["draft"] and not x["prerelease"] for x in releases):
                 raise ApiError(0,"Latest release inconsistent with collection")
             c.append(criterion("Stable release","NOT_PUBLISHED","No published stable release in complete collection"))
             return s
-        if r.get("draft") or r.get("prerelease") or not r.get("published_at"):
+        if (not isinstance(r,dict) or r.get("draft") is not False or r.get("prerelease") is not False
+                or not isinstance(r.get("published_at"),str) or not r["published_at"]
+                or not isinstance(r.get("tag_name"),str) or not r["tag_name"]
+                or type(r.get("id")) is not int or r["id"]<=0):
             raise ApiError(0,"Latest release is not confirmed stable")
         tag=r["tag_name"]
         sha=resolve_tag(api,base,tag)
@@ -152,19 +168,21 @@ def observe(api,p):
                 c.append(evaluate_run(w,sha,tag,runs,lambda rid,attempt:api.pages(base+f"/actions/runs/{rid}/attempts/{attempt}/jobs","jobs")))
             except ApiError as e:
                 c.append(criterion(w["file"],"UNKNOWN",str(e),diagnostic=e.details))
-            except (KeyError,ValueError,TypeError):
+            except (AttributeError,KeyError,ValueError,TypeError):
                 c.append(criterion(w["file"],"UNKNOWN","Workflow evidence unavailable or incomplete"))
         matches=[a for a in s["assets"] if a["name"]==p.get("asset")]
         if not p.get("asset"):
             c.append(criterion("Asset policy","NOT_CONFIGURED","No required asset configured"))
-        elif len(matches)!=1 or not DIGEST.fullmatch(matches[0].get("digest") or ""):
+        elif (len(matches)!=1 or type(matches[0].get("id")) is not int or matches[0]["id"]<=0
+                or type(matches[0].get("size")) is not int or matches[0]["size"]<0
+                or not isinstance(matches[0].get("digest"),str) or not DIGEST.fullmatch(matches[0]["digest"])):
             c.append(criterion("Asset identity","UNKNOWN","Required asset or GitHub digest missing/ambiguous"))
         else:
             s["selected_asset"]=matches[0]
             c.append(criterion("Asset metadata","PASS","Published asset ID and SHA-256 present (not cryptographic proof)"))
     except ApiError as e:
         c.append(criterion("Collection","UNKNOWN",str(e),diagnostic=e.details))
-    except (KeyError,TypeError,ValueError):
+    except (AttributeError,KeyError,TypeError,ValueError):
         c.append(criterion("Collection","UNKNOWN","GitHub evidence incomplete or unavailable"))
     s["observed_at"]=now()
     return s

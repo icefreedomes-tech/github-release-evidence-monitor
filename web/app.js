@@ -1,5 +1,6 @@
 'use strict';
 let data=[];
+let requestGeneration=0;
 const $=id=>document.getElementById(id);
 function el(tag,txt,cls){const x=document.createElement(tag);if(txt!==undefined)x.textContent=txt;if(cls)x.className=cls;return x;}
 function badge(state){return el('span',state,'badge '+state);}
@@ -15,7 +16,27 @@ function render(){
  const delta=el('details');delta.append(el('summary','Observed changes ('+(p.changes||[]).length+')'));for(const x of p.changes||[])delta.append(el('p',x.observed_at+' · '+(x.kind==='release_changed'?('Release '+(x.from||'none')+' → '+(x.to||'none')):(x.asset+' · '+(x.delta>0?'+':'')+x.delta+' downloads')),'change'));a.append(delta);
  const hist=el('details');hist.append(el('summary','Last '+(p.history||[]).length+' observations'));for(const x of p.history||[])hist.append(el('p',x.observed_at+' · '+(x.collection_complete===false?'Collection incomplete':x.release||'No stable release')));a.append(hist);return a;}));
 }
-async function load(){try{const r=await fetch('/api/report');if(!r.ok)throw Error();data=await r.json();render();$('notice').textContent='Local evidence loaded. Refresh checks GitHub.';}catch{$('notice').textContent='Could not load local evidence.';}}
-$('refresh').onclick=async()=>{$('refresh').disabled=true;$('notice').textContent='Refreshing public GitHub evidence…';try{const r=await fetch('/api/refresh',{method:'POST',headers:{'X-Release-Monitor':'refresh'}});if(!r.ok)throw Error();const v=await r.json();data=v.report;render();$('notice').textContent='Refreshed using '+v.requests+' GitHub requests.';}catch{$('notice').textContent='Refresh unavailable. Existing observations retained.';}finally{$('refresh').disabled=false;}};
+async function load(message='Local evidence loaded. Refresh checks GitHub.'){
+ const generation=++requestGeneration;
+ try{
+  const r=await fetch('/api/report');if(!r.ok)throw Error();const result=await r.json();
+  if(generation!==requestGeneration)return;
+  data=result;render();$('notice').textContent=message;
+ }catch{
+  if(generation!==requestGeneration)return;
+  data=[];render();$('notice').textContent='Could not load local evidence. No current status available.';
+ }
+}
+$('refresh').onclick=async()=>{
+ const generation=++requestGeneration;
+ $('refresh').disabled=true;$('notice').textContent='Refreshing public GitHub evidence:';
+ try{
+  const r=await fetch('/api/refresh',{method:'POST',headers:{'X-Release-Monitor':'refresh'}});if(!r.ok)throw Error();const v=await r.json();
+  if(generation!==requestGeneration)return;
+  data=v.report;render();$('notice').textContent='Refreshed using '+v.requests+' GitHub requests.';
+ }catch{
+  if(generation===requestGeneration)await load('Refresh unavailable. Showing last stored evidence.');
+ }finally{$('refresh').disabled=false;}
+};
 $('filter').onchange=render;
 load();setInterval(()=>{if(!$('refresh').disabled)load();},60000);

@@ -20,6 +20,7 @@ jobs:
           python-version: '3.11'
       - run: python -B -m unittest discover -s tests -v
       - run: python -B tests/mutation_check.py
+      - run: node --test tests/test_frontend.cjs
       - name: Confirm version and build archive
         run: |
           echo "Building from $GITHUB_SHA"

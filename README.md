@@ -52,7 +52,7 @@ python -B -m unittest discover -s tests -v
 python -B tests/mutation_check.py
 ```
 
-JSON export includes evidence, reasons, observed changes and historical records.
+JSON export includes evidence, reasons, observed changes and historical records. Changes compare consecutive complete observations, including across collection gaps; timestamps identify when changes were observed, not necessarily when they happened.
 
 ## Release verification
 

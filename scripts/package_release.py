@@ -10,7 +10,7 @@ FILES=(
     "release_monitor/__init__.py","release_monitor/__main__.py","release_monitor/domain.py",
     "release_monitor/github.py","release_monitor/storage.py","release_monitor/verify.py",
     "web/index.html","web/app.js","web/style.css",
-    "tests/test_evidence.py","tests/test_completion.py","tests/test_package.py","tests/mutation_check.py",
+    "tests/test_evidence.py","tests/test_completion.py","tests/test_package.py","tests/test_final_audit.py","tests/test_frontend.cjs","tests/mutation_check.py",
     "scripts/package_release.py",
 )
 def build(root,output):
