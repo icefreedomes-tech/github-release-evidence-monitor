@@ -1,5 +1,6 @@
 """Local-only CLI and dashboard. Standard library runtime, no package install."""
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -141,10 +142,20 @@ def main():
     sub.add_parser("refresh");sub.add_parser("report")
     serve=sub.add_parser("serve");serve.add_argument("--port",type=int,default=8765);serve.add_argument("--interval",type=int,default=0,help="Automatic refresh interval in seconds; 0=manual, minimum 1800")
     v=sub.add_parser("verify");v.add_argument("repo");v.add_argument("file")
+    sub.add_parser("recover-pause")
     a=parser.parse_args();ps=policies(a.config);store=Store(a.db)
     if a.action=="refresh":print(f"GitHub requests: {refresh(ps,store)}")
     elif a.action=="report":print(json.dumps(reports(ps,store),indent=2))
     elif a.action=="serve":server(lambda: policies(a.config),store,a.port,a.interval)
+    elif a.action=="recover-pause":
+        try:
+            deadline=store.recover_pause()
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        if deadline is None:
+            print("No invalid quota pause active")
+        else:
+            print(f"Recovered invalid quota pause; requests paused until {datetime.fromtimestamp(deadline, timezone.utc).isoformat()}")
     elif a.action=="verify":
         p=next((p for p in ps if p["repo"].lower()==a.repo.lower()),None)
         if p is None:raise SystemExit(f"Repository not in watchlist: {a.repo}")

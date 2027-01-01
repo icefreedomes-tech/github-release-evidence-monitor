@@ -45,8 +45,12 @@ for the first scheduled refresh.
 - A fresh observation lasts one hour; a native artifact proof lasts seven days.
   A changed asset or policy does not inherit a pass.
 - A 403 alone does not establish a quota error. Numeric reset/retry values and
-  HTTP-date `Retry-After` headers determine a pause capped at one hour and shared
-  across restarts and processes using the same database.
+  HTTP-date `Retry-After` headers are honored in full and shared across restarts
+  and processes using the same database, without sending requests before the
+  server-permitted time. Implausible values above 24 hours halt automatic requests
+  until the operator checks GitHub's rate limit and runs
+  `python -m release_monitor recover-pause`, which refuses to clear a valid active
+  pause and keeps at least a 60-second cooldown.
   Repository lookups are case-insensitive.
   Last-known releases are historical. An interrupted read leaves evidence incomplete.
 - Public GitHub only. Up to ten distinct repositories, 40 requests per refresh,
@@ -81,9 +85,10 @@ Stop other versions and back up the local database before upgrading. The first
 open of a version 1 database adds a state table and an observation index without
 rewriting evidence. Older positive observations require refresh under the
 current collector. A valid matching version 2 artifact proof can still be reused.
-Report and verification select the newest UTC observation, with insertion order
-breaking exact ties. The offline rollback SQL in `release_monitor/downgrade.sql`
-retains the ledger. An older client does not enforce it.
+Report and verification select the newest observation by true UTC instant across
+both existing and new rows, with insertion order breaking exact ties. The offline
+rollback SQL in `release_monitor/downgrade.sql` retains the ledger. An older client
+does not enforce it.
 
 ## Inspect and test
 

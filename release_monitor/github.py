@@ -11,10 +11,9 @@ import urllib.error
 from urllib.parse import quote, urlsplit, parse_qs
 from . import __version__
 from .budget import LIMITS, BudgetLimit, reserve
-from .domain import COLLECTION_VERSION, SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run, positive_id
+from .domain import COLLECTION_VERSION, MAX_SANE_PAUSE, SHA, asset_key, now, criterion, policy_hash, evaluate_run, matching_run, positive_id
 
 BASE="https://api.github.com"
-MAX_PAUSE=3600
 class ApiError(Exception):
     def __init__(self,status,reason,details=None):
         self.status=status
@@ -35,7 +34,7 @@ def rate_headers(headers):
             try:
                 dt=parsedate_to_datetime(value)
                 if dt.tzinfo is not None:
-                    out[key]=max(0,min(MAX_PAUSE,int(dt.timestamp()-time.time())))
+                    out[key]=max(0,int(dt.timestamp()-time.time()))
             except (TypeError,ValueError,OverflowError):
                 pass
     return out
@@ -72,6 +71,7 @@ class GitHub:
         self.budget=LIMITS["requests_per_refresh"] if budget is None else budget
         self.requests=0
         self.defer_until=0
+        self.pause_invalid=False
         self.opener=_LazyOpener()
         self.store = None
         self.next_start = None
@@ -80,16 +80,29 @@ class GitHub:
         self.store = store
         if store is not None:
             self.defer_until = max(self.defer_until, store.state("pause"))
+            self.pause_invalid = bool(store.state("pause_invalid")) or self.defer_until > time.time() + MAX_SANE_PAUSE
     def _quota(self,rate,limited=False):
         if not limited and rate.get("remaining")!=0:return
         t=time.time()
-        delay=min(max(rate.get("retry_after",0),rate.get("reset",0)-t,60),MAX_PAUSE)
+        raw_waits=[]
+        if "retry_after" in rate:raw_waits.append(rate["retry_after"])
+        if "reset" in rate:raw_waits.append(rate["reset"]-t)
+        if any(w>MAX_SANE_PAUSE for w in raw_waits):
+            valid_waits=[w for w in raw_waits if w<=MAX_SANE_PAUSE]
+            self.pause_invalid=True
+            self.defer_until=max(self.defer_until,t+max(valid_waits+[60]))
+            if self.store is not None:
+                self.store.flag_invalid_pause(math.ceil(self.defer_until))
+            return
+        delay=max(raw_waits+[60])
         self.defer_until=max(self.defer_until,t+delay)
         if self.store is not None:
             self.store.pause_until(math.ceil(self.defer_until))
     def get(self,path):
         if not path.startswith("/") or path.startswith("//") or self.requests>=self.budget:
             raise ApiError(0,"Request budget or path rejected")
+        if self.pause_invalid or self.defer_until>time.time()+MAX_SANE_PAUSE:
+            raise ApiError(0,"Invalid or excessive GitHub quota pause; verify GitHub rate limit and run recover-pause",{"kind":"invalid_quota_pause","endpoint":path.split("?")[0]})
         if time.time()<self.defer_until:
             raise ApiError(0,"GitHub quota pause; retry after indicated time",{"kind":"rate_limited","retry_at":int(self.defer_until),"endpoint":path.split("?")[0]})
         headers={"Accept":"application/vnd.github+json","User-Agent":f"ReleaseEvidenceMonitor/{__version__}",
@@ -113,7 +126,13 @@ class GitHub:
             kind=error_kind(e.code,rate)
             if kind=="rate_limited":self._quota(rate,True)
             details={"kind":kind,"endpoint":path.split("?")[0],"rate":rate}
-            if kind=="rate_limited":details["retry_at"]=int(self.defer_until)
+            if kind=="rate_limited":
+                if self.pause_invalid:
+                    kind="invalid_quota_pause"
+                    details["kind"]=kind
+                    details["recovery"]="recover-pause"
+                else:
+                    details["retry_at"]=int(self.defer_until)
             e.close()
             raise ApiError(e.code,f"GitHub HTTP {e.code}: {kind.replace('_',' ')}",details) from None
         except (OSError, HTTPException, ValueError):

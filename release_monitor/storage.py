@@ -1,14 +1,17 @@
 """Local SQLite storage of normalized observations, not raw API responses."""
 import json
+import math
 import sqlite3
+import time
 from contextlib import contextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
-from .domain import view, asset_key
+from .domain import MAX_SANE_PAUSE, view, asset_key
 
-# The collector writes canonical UTC timestamps. Row IDs only break equal-time ties.
-RECENT = "SELECT payload FROM snapshots WHERE lower(repo)=lower(?) ORDER BY observed DESC, id DESC"
+# The collector writes canonical UTC timestamps. Reads also sort legacy formats by UTC instant.
 WINDOW = 30
+ORDER_ROWS = "SELECT id, observed FROM snapshots WHERE lower(repo)=lower(?)"
+FETCH_PAYLOAD = "SELECT payload FROM snapshots WHERE id=?"
 
 
 def canonical_observed(value):
@@ -19,6 +22,33 @@ def canonical_observed(value):
     except (TypeError, ValueError):
         pass
     return str(value)
+
+
+def _parse_aware(value):
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def ordered_ids(connection, repo):
+    rows = connection.execute(ORDER_ROWS, (repo,)).fetchall()
+    # Compare parsed UTC instants when available; insertion ID only breaks exact ties.
+    aware = sorted(
+        ((dt, rid) for rid, obs in rows for dt in (_parse_aware(obs),) if dt is not None),
+        reverse=True,
+    )
+    other = sorted(
+        ((str(obs), rid) for rid, obs in rows if _parse_aware(obs) is None),
+        reverse=True,
+    )
+    return [rid for _, rid in aware] + [rid for _, rid in other]
+
+
+def fetch_payload(connection, row_id):
+    row = connection.execute(FETCH_PAYLOAD, (row_id,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def collected(snapshot):
@@ -74,6 +104,33 @@ class Store:
                          ON CONFLICT(name) DO UPDATE SET value=max(value,excluded.value)""",
                       (deadline,))
 
+    def flag_invalid_pause(self, deadline):
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("""INSERT INTO monitor_state VALUES ('pause', ?)
+                         ON CONFLICT(name) DO UPDATE SET value=max(value,excluded.value)""",
+                      (deadline,))
+            c.execute("INSERT OR REPLACE INTO monitor_state VALUES ('pause_invalid', 1)")
+
+    def recover_pause(self, now_ts=None):
+        with self.db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            state = dict(c.execute("SELECT name,value FROM monitor_state"))
+            pause = state.get("pause", 0)
+            invalid = bool(state.get("pause_invalid", 0))
+            t = time.time() if now_ts is None else now_ts
+            if not invalid and pause <= t + MAX_SANE_PAUSE:
+                if pause > t:
+                    raise ValueError("Active quota pause is within valid bounds; wait until reset instead of bypassing quota")
+                return None
+            floor = math.ceil(t + 60)
+            new_pause = max(pause, floor) if pause <= t + MAX_SANE_PAUSE else floor
+            c.executemany(
+                "INSERT OR REPLACE INTO monitor_state VALUES (?,?)",
+                [("pause", new_pause), ("pause_invalid", 0)],
+            )
+            return new_pause
+
     def save(self,s):
         with self.db() as c:
             c.execute("INSERT INTO snapshots(repo,observed,payload) VALUES(?,?,?)",(s["repo"],canonical_observed(s["observed_at"]),json.dumps(s)))
@@ -82,14 +139,25 @@ class Store:
             c.execute("DELETE FROM proofs WHERE lower(repo)=lower(?)",(repo,))
             c.execute("INSERT INTO proofs VALUES(?,?)",(repo,json.dumps(p)))
     def latest(self,repo):
-        with self.db() as c:r=c.execute(RECENT+" LIMIT 1",(repo,)).fetchone()
-        return json.loads(r[0]) if r else None
+        with self.db() as c:
+            c.execute("BEGIN")
+            ids = ordered_ids(c, repo)
+            if not ids:
+                return None
+            return fetch_payload(c, ids[0])
     def report(self,repo):
         with self.db() as c:
             # Keep current snapshot, history and proof on one consistent read transaction.
             c.execute("BEGIN")
-            observations, baseline = read_window(c.execute(RECENT, (repo,)))
-            if not observations:return None
+            ids = ordered_ids(c, repo)
+            if not ids:return None
+            observations = [fetch_payload(c, rid) for rid in ids[:WINDOW]]
+            baseline = None
+            for rid in ids[WINDOW:]:
+                candidate = fetch_payload(c, rid)
+                if candidate is not None and collected(candidate):
+                    baseline = candidate
+                    break
             p=c.execute("SELECT payload FROM proofs WHERE lower(repo)=lower(?)",(repo,)).fetchone()
         s=observations[0]
         result=view(s,json.loads(p[0]) if p else None)

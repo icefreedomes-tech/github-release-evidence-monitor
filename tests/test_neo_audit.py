@@ -172,38 +172,116 @@ class GitHubAndTransportAuditTests(unittest.TestCase):
         req = fake.open.call_args.args[0]
         self.assertEqual(req.get_header("User-agent"), f"ReleaseEvidenceMonitor/{__version__}")
 
-    def test_quota_pause_is_capped_and_http_date_retry_after_supported(self):
+    def test_quota_pause_honors_valid_long_waits_and_flags_invalid_headers(self):
+        # F2: legitimate waits above 1h must be honored in full, never truncated early.
         with tempfile.TemporaryDirectory() as d:
-            st = storage.Store(Path(d) / "db.sqlite3")
-            client = github.GitHub()
-            client.begin_refresh(st)
-            err = urllib.error.HTTPError(
-                "https://api.github.com/repos/example/project", 429, "limit",
-                {"Retry-After": "999999999999"}, io.BytesIO(b"{}"),
-            )
-            client.opener = Mock(open=Mock(side_effect=err))
-            with patch("release_monitor.github.time.time", return_value=10000):
-                with self.assertRaises(github.ApiError):
-                    client.get("/repos/example/project")
-                self.assertEqual(st.state("pause"), 10000 + github.MAX_PAUSE)
-                self.assertEqual(client.defer_until, 10000 + github.MAX_PAUSE)
+            st = storage.Store(Path(d) / "long.sqlite3")
+            for label, hdrs in (
+                ("numeric_retry_after", {"Retry-After": "7200"}),
+                ("reset_epoch", {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "17200"}),
+                ("http_date_2h", {"Retry-After": formatdate(17200, usegmt=True)}),
+            ):
+                with self.subTest(label=label):
+                    with st.db() as c:
+                        c.execute("DELETE FROM monitor_state")
+                    client = github.GitHub()
+                    client.begin_refresh(st)
+                    err = urllib.error.HTTPError(
+                        "https://api.github.com/repos/example/project", 429 if "reset" not in label else 403,
+                        "limit", hdrs, io.BytesIO(b"{}"),
+                    )
+                    client.opener = Mock(open=Mock(side_effect=err))
+                    with patch("release_monitor.github.time.time", return_value=10000):
+                        with self.assertRaises(github.ApiError) as caught:
+                            client.get("/repos/example/project")
+                        self.assertEqual(caught.exception.details["kind"], "rate_limited")
+                        self.assertEqual(st.state("pause"), 17200)
+                        self.assertEqual(client.defer_until, 17200)
+                    # Request after 1h (13601) must still be refused until 17200.
+                    with patch("release_monitor.github.time.time", return_value=13601):
+                        with self.assertRaises(github.ApiError) as still_paused:
+                            client.get("/repos/example/project")
+                        self.assertEqual(still_paused.exception.details["kind"], "rate_limited")
+                        with self.assertRaises(ValueError):
+                            st.recover_pause(now_ts=13601)
 
-            # Reset pause and check HTTP-date Retry-After on HTTP 403.
+            # Implausible Retry-After (>24h) alongside valid X-RateLimit-Reset must halt
+            # automatic requests instead of silently shortening and polling early.
             with st.db() as c:
-                c.execute("DELETE FROM monitor_state WHERE name='pause'")
-            client2 = github.GitHub()
-            client2.begin_refresh(st)
-            future_date = formatdate(10180, usegmt=True)
-            err_date = urllib.error.HTTPError(
-                "https://api.github.com/repos/example/project", 403, "limit",
-                {"Retry-After": future_date}, io.BytesIO(b"{}"),
+                c.execute("DELETE FROM monitor_state")
+            client_bad = github.GitHub()
+            client_bad.begin_refresh(st)
+            err_bad = urllib.error.HTTPError(
+                "https://api.github.com/repos/example/project", 429, "limit",
+                {"Retry-After": "999999999999", "X-RateLimit-Reset": "11800"},
+                io.BytesIO(b"{}"),
             )
-            client2.opener = Mock(open=Mock(side_effect=err_date))
+            client_bad.opener = Mock(open=Mock(side_effect=err_bad))
             with patch("release_monitor.github.time.time", return_value=10000):
-                with self.assertRaises(github.ApiError) as caught:
-                    client2.get("/repos/example/project")
-                self.assertEqual(caught.exception.details["kind"], "rate_limited")
-                self.assertEqual(st.state("pause"), 10180)
+                with self.assertRaises(github.ApiError) as bad_caught:
+                    client_bad.get("/repos/example/project")
+                self.assertEqual(bad_caught.exception.details["kind"], "invalid_quota_pause")
+                self.assertEqual(st.state("pause_invalid"), 1)
+                self.assertGreaterEqual(st.state("pause"), 11800)
+            # Even past 1h (13700), automatic requests must stay halted until recovery.
+            client_restart = github.GitHub()
+            client_restart.begin_refresh(st)
+            client_restart.opener = Mock()
+            with patch("release_monitor.github.time.time", return_value=13700):
+                with self.assertRaises(github.ApiError) as halted:
+                    client_restart.get("/repos/example/project")
+                self.assertEqual(halted.exception.details["kind"], "invalid_quota_pause")
+                with self.assertRaises(budget.BudgetLimit):
+                    budget.reserve(st, "rest")
+                client_restart.opener.open.assert_not_called()
+            # Recovery clears pause_invalid while preserving valid reset 11800.
+            recovered = st.recover_pause(now_ts=10000)
+            self.assertEqual(recovered, 11800)
+            self.assertEqual(st.state("pause_invalid"), 0)
+            with patch("release_monitor.github.time.time", return_value=11799):
+                with self.assertRaises(budget.BudgetLimit):
+                    budget.reserve(st, "rest")
+
+            # Corrupted pause epoch without pause_invalid flag still halts and recovers with >=60s floor.
+            with st.db() as c:
+                c.execute("DELETE FROM monitor_state")
+                c.execute("INSERT INTO monitor_state VALUES ('pause', 999999999999)")
+            with patch("release_monitor.github.time.time", return_value=10000):
+                with self.assertRaises(budget.BudgetLimit):
+                    budget.reserve(st, "rest")
+            safe_deadline = st.recover_pause(now_ts=10000)
+            self.assertEqual(safe_deadline, 10060)
+            with patch("release_monitor.github.time.time", return_value=10030):
+                with self.assertRaises(budget.BudgetLimit):
+                    budget.reserve(st, "rest")
+            with patch("release_monitor.github.time.time", return_value=10061):
+                budget.reserve(st, "rest")
+
+    def test_cli_recover_pause_refuses_valid_pause_and_recovers_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            cfg = tmp / "watch.json"
+            cfg.write_text(json.dumps([POL]), encoding="utf-8")
+            db = tmp / "db.sqlite3"
+            st = storage.Store(db)
+            now_s = int(time.time())
+            st.pause_until(now_s + 3600)
+            blocked = subprocess.run(
+                [sys.executable, "-B", "-m", "release_monitor", "--config", str(cfg), "--db", str(db), "recover-pause"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertEqual(st.state("pause"), now_s + 3600)
+
+            with st.db() as c:
+                c.execute("INSERT OR REPLACE INTO monitor_state VALUES ('pause', 999999999999)")
+            ok = subprocess.run(
+                [sys.executable, "-B", "-m", "release_monitor", "--config", str(cfg), "--db", str(db), "recover-pause"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(ok.returncode, 0)
+            self.assertLessEqual(st.state("pause"), int(time.time()) + 65)
+            self.assertGreaterEqual(st.state("pause"), int(time.time()) + 55)
 
     def test_pages_rejects_zero_id(self):
         # F10: id == 0 must be rejected consistently across pages() and asset_key().
@@ -263,22 +341,65 @@ class GitHubAndTransportAuditTests(unittest.TestCase):
 
 
 class StorageAuditTests(unittest.TestCase):
-    def test_timestamp_ordering_normalizes_iso_formats(self):
-        # F7: Z vs +00:00 microseconds and non-UTC offsets must sort by true UTC instant.
+    def test_preexisting_mixed_format_rows_sort_by_utc_instant_and_stay_intact(self):
+        # F7: rows inserted directly without Store.save() must sort by true UTC instant
+        # without rewriting stored payloads or losing history across >30 rows.
         with tempfile.TemporaryDirectory() as d:
-            st = storage.Store(Path(d) / "z.sqlite3")
-            s_old = {**snapshot(), "observed_at": "2027-01-01T21:00:00Z"}
-            s_new = {**snapshot(), "observed_at": "2027-01-01T21:00:00.500000+00:00"}
-            st.save(s_old)
-            st.save(s_new)
-            self.assertEqual(st.latest(POL["repo"])["observed_at"], s_new["observed_at"])
+            st = storage.Store(Path(d) / "legacy.sqlite3")
+            raw_rows = [
+                (1, "2027-01-01T21:00:00Z", "v1.0.1"),                 # 21:00:00.000000 UTC
+                (2, "2027-01-01T21:00:00.500000+00:00", "v1.0.2"),     # 21:00:00.500000 UTC
+                (3, "2027-01-01T21:30:00+02:00", "v1.0.0"),            # 19:30:00.000000 UTC (oldest)
+                (4, "2027-01-01T16:00:01-05:00", "v1.0.3"),            # 21:00:01.000000 UTC (tie, lower id)
+                (5, "2027-01-01T21:00:01Z", "v1.0.4"),                 # 21:00:01.000000 UTC (tie, higher id -> newest)
+            ]
+            with st.db() as c:
+                for rid, obs, tag in raw_rows:
+                    snap = copy.deepcopy(snapshot())
+                    snap["observed_at"] = obs
+                    snap["release"]["id"] = rid
+                    snap["release"]["tag"] = tag
+                    c.execute(
+                        "INSERT INTO snapshots(id, repo, observed, payload) VALUES (?,?,?,?)",
+                        (rid, POL["repo"], obs, json.dumps(snap)),
+                    )
+                before_rows = c.execute("SELECT id, repo, observed, payload FROM snapshots ORDER BY id").fetchall()
+            self.assertEqual(st.latest(POL["repo"])["release"]["tag"], "v1.0.4")
+            rep = st.report(POL["repo"])
+            self.assertEqual(
+                [h["release"] for h in rep["history"]],
+                ["v1.0.4", "v1.0.3", "v1.0.2", "v1.0.1", "v1.0.0"],
+            )
+            self.assertEqual(
+                [(e["from"], e["to"]) for e in rep["changes"]],
+                [("v1.0.3", "v1.0.4"), ("v1.0.2", "v1.0.3"), ("v1.0.1", "v1.0.2"), ("v1.0.0", "v1.0.1")],
+            )
+            with st.db() as c:
+                after_rows = c.execute("SELECT id, repo, observed, payload FROM snapshots ORDER BY id").fetchall()
+            self.assertEqual(before_rows, after_rows)
 
-            st2 = storage.Store(Path(d) / "off.sqlite3")
-            s_utc = {**snapshot(), "observed_at": "2027-01-01T20:00:00+00:00"}
-            s_plus2 = {**snapshot(), "observed_at": "2027-01-01T21:30:00+02:00"}
-            st2.save(s_utc)
-            st2.save(s_plus2)
-            self.assertEqual(st2.latest(POL["repo"])["observed_at"], s_utc["observed_at"])
+            # Verify >30 mixed-format rows still locate the true baseline outside the 30-row window.
+            st31 = storage.Store(Path(d) / "legacy31.sqlite3")
+            with st31.db() as c:
+                base = copy.deepcopy(snapshot())
+                base["observed_at"] = "2027-01-01T10:00:00+00:00"
+                base["assets"] = [{"id": 5, "name": "file.tar", "size": 4, "digest": "sha256:" + "f" * 64, "download_count": 2}]
+                c.execute("INSERT INTO snapshots(id, repo, observed, payload) VALUES (?,?,?,?)",
+                          (1, POL["repo"], base["observed_at"], json.dumps(base)))
+                for i in range(30):
+                    ts = f"2027-01-01T11:{i:02d}:00Z"
+                    gap = {**snapshot(), "observed_at": ts, "release": None, "assets": [],
+                           "criteria": [{"name": "Collection", "state": "UNKNOWN", "reason": "gap"}]}
+                    c.execute("INSERT INTO snapshots(id, repo, observed, payload) VALUES (?,?,?,?)",
+                              (2 + i, POL["repo"], ts, json.dumps(gap)))
+                newest = copy.deepcopy(base)
+                newest["observed_at"] = "2027-01-01T12:00:00.250000+00:00"
+                newest["assets"][0]["download_count"] = 9
+                c.execute("INSERT INTO snapshots(id, repo, observed, payload) VALUES (?,?,?,?)",
+                          (32, POL["repo"], newest["observed_at"], json.dumps(newest)))
+            rep31 = st31.report(POL["repo"])
+            self.assertEqual(len(rep31["history"]), 30)
+            self.assertEqual([e.get("delta") for e in rep31["changes"]], [7])
 
     def test_case_insensitive_repo_lookup_and_proof_replacement(self):
         # F8: mixed casing must find stored snapshot/proof without duplicating proof rows.

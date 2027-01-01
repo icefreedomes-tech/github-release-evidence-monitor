@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import sys
 import time
+from .domain import MAX_SANE_PAUSE
 
 
 def validate_limits(values):
@@ -32,6 +33,8 @@ def reserve(store, service, next_start=None):
         connection.execute("BEGIN IMMEDIATE")
         state = dict(connection.execute("SELECT name,value FROM monitor_state"))
         timestamp = time.time()
+        if state.get("pause_invalid", 0) or state.get("pause", 0) > timestamp + MAX_SANE_PAUSE:
+            raise BudgetLimit("Invalid or excessive GitHub quota pause; verify GitHub rate limit and run recover-pause", max(state.get("pause", 0), int(timestamp) + 60))
         if state.get("pause", 0) > timestamp:
             raise BudgetLimit("GitHub quota pause", state["pause"])
         hour = int(timestamp // 3600)
