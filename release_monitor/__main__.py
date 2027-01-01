@@ -48,10 +48,11 @@ def make_server(ps,store,port,interval=0):
             finally:lock.release()
     class Handler(BaseHTTPRequestHandler):
         def allowed_host(self):return self.headers.get("Host") in (f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}")
-        def send_bytes(self,data,kind,code=200):
+        def send_bytes(self,data,kind,code=200,download=False):
             self.send_response(code)
             self.send_header("Content-Type",kind)
             self.send_header("Content-Length",str(len(data)))
+            if download:self.send_header("Content-Disposition",'attachment; filename="release-evidence.json"')
             self.send_header("Cache-Control","no-store")
             self.send_header("X-Content-Type-Options","nosniff")
             self.send_header("Referrer-Policy","no-referrer")
@@ -66,6 +67,8 @@ def make_server(ps,store,port,interval=0):
                 kind={"html":"text/html","js":"text/javascript","css":"text/css"}[f.split(".")[-1]]
                 return self.send_bytes((ROOT/"web"/f).read_bytes(),kind+"; charset=utf-8")
             if self.path=="/api/report":return self.json(reports(ps,store))
+            if self.path=="/api/export":
+                return self.send_bytes(json.dumps(reports(ps,store),indent=2).encode("utf-8"),"application/json; charset=utf-8",download=True)
             return self.json({"error":"Not found"},404)
         def do_POST(self):
             origin=self.headers.get("Origin")

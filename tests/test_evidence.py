@@ -156,7 +156,11 @@ class MonitorTests(unittest.TestCase):
                     with urllib.request.urlopen(url+"/",timeout=3) as r:
                         self.assertIn(b"Release Evidence Monitor",r.read());self.assertEqual(r.status,200)
                     with urllib.request.urlopen(url+"/api/report",timeout=3) as r:
-                        self.assertEqual(json.load(r)[0]["state"],"UNKNOWN")
+                        current=json.load(r)
+                        self.assertEqual(current[0]["state"],"UNKNOWN")
+                    with urllib.request.urlopen(url+"/api/export",timeout=3) as r:
+                        self.assertEqual(r.headers["Content-Disposition"],'attachment; filename="release-evidence.json"')
+                        self.assertEqual(json.load(r),current)
                     request=urllib.request.Request(url+"/api/refresh",method="POST",data=b"",headers={"Origin":url,"X-Release-Monitor":"refresh"})
                     with patch("release_monitor.__main__.refresh",return_value=0) as mocked:
                         with urllib.request.urlopen(request,timeout=3) as r:self.assertEqual(json.load(r)["requests"],0)

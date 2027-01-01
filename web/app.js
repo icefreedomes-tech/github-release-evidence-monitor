@@ -17,6 +17,5 @@ function render(){
 }
 async function load(){try{const r=await fetch('/api/report');if(!r.ok)throw Error();data=await r.json();render();$('notice').textContent='Local evidence loaded. Refresh checks GitHub.';}catch{$('notice').textContent='Could not load local evidence.';}}
 $('refresh').onclick=async()=>{$('refresh').disabled=true;$('notice').textContent='Refreshing public GitHub evidence…';try{const r=await fetch('/api/refresh',{method:'POST',headers:{'X-Release-Monitor':'refresh'}});if(!r.ok)throw Error();const v=await r.json();data=v.report;render();$('notice').textContent='Refreshed using '+v.requests+' GitHub requests.';}catch{$('notice').textContent='Refresh unavailable. Existing observations retained.';}finally{$('refresh').disabled=false;}};
-$('export').onclick=()=>{const u=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const a=el('a');a.href=u;a.download='release-evidence.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);};
 $('filter').onchange=render;
 load();setInterval(()=>{if(!$('refresh').disabled)load();},60000);
